@@ -1,14 +1,16 @@
 /**
- * @ Author: luoqi
- * @ Create Time: 2024-11-08 17:16
- * @ Modified by: luoqi
- * @ Modified time: 2025-03-14 09:05
- * @ Description:
+ * Author: luoqi
+ * Created Date: 2025-12-23 16:08:59
+ * Last Modified: 2026-09-06 00:14:51
+ * Modified By: luoqi at <**@****>
+ * Copyright (c) 2026 <*****>
+ * Description:
  */
 
 #include "qwave.h"
 
-static const qfp_t _fast_sin_table[91] = {
+// clang-format off
+static const fp_t fast_sin_table_[91] = {
     0.0,           0.017452406,   0.034899497,   0.052335956,   0.069756474,
     0.087155743,   0.104528463,   0.121869343,   0.139173101,   0.156434465,
     0.173648178,   0.190809,      0.207911,      0.224951,      0.241922,
@@ -29,26 +31,27 @@ static const qfp_t _fast_sin_table[91] = {
     0.996195,      0.997564,      0.99863,       0.999391,      0.999848,
     1.0
 };
+// clang-format on
 
-static inline qfp_t fmodf_(qfp_t x, qfp_t y)
+static inline fp_t fmodf_(fp_t x, fp_t y)
 {
     if(y == 0) {
         return NAN;
     }
 
-    qfp_t abs_y = y < 0 ? -y : y;
-    qfp_t sign_x = x < 0 ? -1 : 1;
-    qfp_t abs_x = x < 0 ? -x : x;
+    fp_t abs_y = y < 0 ? -y : y;
+    fp_t sign_x = x < 0 ? -1 : 1;
+    fp_t abs_x = x < 0 ? -x : x;
 
-    qfp_t div = abs_x / abs_y;
-    qfp_t int_part = div >= 0 ? (qfp_t)((int)div) : -(qfp_t)((int)-div);
+    fp_t div = abs_x / abs_y;
+    fp_t int_part = div >= 0 ? (fp_t)((int)div) : -(fp_t)((int)-div);
 
-    qfp_t result = abs_x - (int_part * abs_y);
+    fp_t result = abs_x - (int_part * abs_y);
 
     return sign_x * result;
 }
 
-static qfp_t fsin_(qfp_t deg)
+static fp_t sin_(fp_t deg)
 {
     deg = fmodf_(deg, 360);
 
@@ -63,31 +66,26 @@ static qfp_t fsin_(qfp_t deg)
     }
 
     // Calculate the lookup table index and interpolation factor
-    int index = (int)deg;  // 1° resolution
+    int index = (int)deg; // 1° resolution
     if(index >= 90) {
-        return sign * _fast_sin_table[90];
+        return sign * fast_sin_table_[90];
     }
-    qfp_t fraction = deg - index;
+    fp_t fraction = deg - index;
 
-    qfp_t sin_val = _fast_sin_table[index] * (1 - fraction) + _fast_sin_table[index + 1] * fraction;
+    fp_t sin_val = fast_sin_table_[index] * (1 - fraction) + fast_sin_table_[index + 1] * fraction;
     return sign * sin_val;
 }
 
-static inline qfp_t fcos_(qfp_t x)
+static inline fp_t gen_sin_(QWaveGen *gen)
 {
-    return fsin_(x + 90);
-}
-
-static inline qfp_t sin_gen_(QWaveGen *gen)
-{
-    qfp_t x = (gen->t * 360) * gen->frq;
-    gen->output = fsin_(x) + gen->bias;
+    fp_t x = (gen->t * 360) * gen->frq;
+    gen->output = sin_(x) + gen->bias;
     return gen->output;
 }
 
-static inline qfp_t tri_gen_(QWaveGen *gen)
+static inline fp_t _gen_tri(QWaveGen *gen)
 {
-    qfp_t norm = gen->t * gen->frq;
+    fp_t norm = gen->t * gen->frq;
 
     if(norm < 0.25) {
         gen->output = 4 * norm;
@@ -100,20 +98,20 @@ static inline qfp_t tri_gen_(QWaveGen *gen)
     return gen->output;
 }
 
-static inline qfp_t saw__gen_(QWaveGen *gen)
+static inline fp_t gen_saw_(QWaveGen *gen)
 {
     gen->output = gen->t * gen->frq;
     return gen->output;
 }
 
-static inline qfp_t antsaw_gen_(QWaveGen *gen)
+static inline fp_t gen_antsaw_(QWaveGen *gen)
 {
     gen->output = -(gen->t * gen->frq);
     gen->output += gen->bias;
     return gen->output;
 }
 
-static inline qfp_t sqr_gen_(QWaveGen *gen)
+static inline fp_t gen_sqr_(QWaveGen *gen)
 {
     // Square wave: first half period: +1; second half: -1.
     if(gen->t < gen->half_period) {
@@ -125,7 +123,7 @@ static inline qfp_t sqr_gen_(QWaveGen *gen)
     return gen->output;
 }
 
-static inline qfp_t noise_gen_(QWaveGen *gen)
+static inline fp_t gen_noise_(QWaveGen *gen)
 {
     uint32_t x = gen->prng_state;
     x ^= x << 13;
@@ -133,11 +131,11 @@ static inline qfp_t noise_gen_(QWaveGen *gen)
     x ^= x << 5;
     gen->prng_state = x;
     // Map x (0 ~ 0xffffffffu) to [-1, 1]
-    gen->output = ((qfp_t)x / 0xffffffffu) * 2 - 1 + gen->bias;
+    gen->output = ((fp_t)x / (fp_t)0xffffffffu) * 2 - 1 + gen->bias;
     return gen->output;
 }
 
-int qwave_init(QWaveGen *gen, QWaveType type, qfp_t fs, qfp_t frq, qfp_t bias, uint32_t seed)
+int qwave_init(QWaveGen *gen, QWaveType type, fp_t fs, fp_t frq, fp_t bias, uint32_t seed)
 {
     if(!gen || fs <= 0 || frq <= 0) {
         return -1;
@@ -170,43 +168,43 @@ int qwave_signal_set(QWaveGen *gen, QWaveType type)
     return 0;
 }
 
-static inline qfp_t _qwave_out(QWaveGen *gen)
+static inline fp_t _qwave_out(QWaveGen *gen)
 {
     if(!gen) {
         return 0;
     }
     switch(gen->type) {
-    case QWAVE_SINE:
-        return sin_gen_(gen);
-    case QWAVE_TRIANGLE:
-        return tri_gen_(gen);
-    case QWAVE_SAWTOOTH:
-        return saw__gen_(gen);
-    case QWAVE_ANTSAWTOOTH:
-        return antsaw_gen_(gen);
-    case QWAVE_SQUARE:
-        return sqr_gen_(gen);
-    case QWAVE_NOISE:
-        return noise_gen_(gen);
+    case QWAVE_TYPE_SINE:
+        return gen_sin_(gen);
+    case QWAVE_TYPE_TRIANGLE:
+        return _gen_tri(gen);
+    case QWAVE_TYPE_SAWTOOTH:
+        return gen_saw_(gen);
+    case QWAVE_TYPE_ANTSAWTOOTH:
+        return gen_antsaw_(gen);
+    case QWAVE_TYPE_SQUARE:
+        return gen_sqr_(gen);
+    case QWAVE_TYPE_NOISE:
+        return gen_noise_(gen);
     default:
         return 0;
     }
 }
 
-qfp_t qwave_gen(QWaveGen *gen)
+fp_t qwave_output(QWaveGen *gen)
 {
     if(!gen) {
         return 0;
     }
 
-    qfp_t out = _qwave_out(gen) * gen->amp;
+    fp_t out = _qwave_out(gen) * gen->amp;
 
     gen->t += gen->ts;
     gen->t = fmodf_(gen->t, gen->period);
     return out;
 }
 
-int qwave_bias_set(QWaveGen *gen, qfp_t bias)
+int qwave_bias_set(QWaveGen *gen, fp_t bias)
 {
     if(!gen) {
         return -1;
@@ -215,7 +213,7 @@ int qwave_bias_set(QWaveGen *gen, qfp_t bias)
     return 0;
 }
 
-int qwave_fs_set(QWaveGen *gen, qfp_t fs)
+int qwave_fs_set(QWaveGen *gen, fp_t fs)
 {
     if(!gen || fs <= 0) {
         return -1;
@@ -225,7 +223,7 @@ int qwave_fs_set(QWaveGen *gen, qfp_t fs)
     return 0;
 }
 
-int qwave_frq_set(QWaveGen *gen, qfp_t frq)
+int qwave_frq_set(QWaveGen *gen, fp_t frq)
 {
     if(!gen || frq <= 0) {
         return -1;
@@ -236,12 +234,12 @@ int qwave_frq_set(QWaveGen *gen, qfp_t frq)
     return 0;
 }
 
-int qwave_amp_set(QWaveGen *gen, qfp_t amp)
+int qwave_amp_set(QWaveGen *gen, fp_t amp)
 {
-    if(!gen || amp <= 0) {
+    if(!gen || amp < 0) {
         return -1;
     }
-    gen->amp = amp / 2;
+    gen->amp = amp;
     return 0;
 }
 

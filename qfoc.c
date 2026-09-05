@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2025-11-11 19:00:21
- * Last Modified: 2026-01-07 17:31:23
+ * Last Modified: 2026-09-06 00:31:50
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2025 <*****>
  * Description:
@@ -9,98 +9,50 @@
 
 #include "qfoc.h"
 
-static inline  qfp_t _clamp(qfp_t val, qfp_t min, qfp_t max)
+static inline fp_t clamp_(fp_t val, fp_t min, fp_t max)
 {
     return (val > max) ? max : ((val < min) ? min : val);
 }
 
-static void *_memset(void *dest, int c, uint32_t n)
-{
-    if(!dest) {
-        return NULL;
-    }
-
-    if(n == 0) {
-        return dest;
-    }
-
-    uint8_t *pdest = (uint8_t *)dest;
-    uint8_t value = (uint8_t)c;
-
-    if(n >= 4 && ((uintptr_t)pdest & 3) == 0) {
-        uint32_t fill = value | (value << 8) | (value << 16) | (value << 24);
-        uint32_t *pdest32 = (uint32_t *)pdest;
-
-        while(n >= 4) {
-            *pdest32++ = fill;
-            n -= 4;
-        }
-
-        pdest = (uint8_t *)pdest32;
-    }
-
-    while(n--) {
-        *pdest++ = value;
-    }
-
-    return dest;
-}
-
-static inline qfp_t _rpm2deg(qfp_t rpm)
-{
-    return 6 * rpm;
-}
-
-static inline qfp_t _deg2rpm(qfp_t deg)
-{
-    return deg / 6;
-}
-
-static inline qfp_t _fmodf(qfp_t x, qfp_t y)
-{
-    if(y == 0) {
-        return NAN;
-    }
-
-    qfp_t abs_y = y < 0 ? -y : y;
-    qfp_t sign_x = x < 0 ? -1 : 1;
-    qfp_t abs_x = x < 0 ? -x : x;
-
-    qfp_t div = abs_x / abs_y;
-    qfp_t int_part = div >= 0 ? (qfp_t)((int)div) : -(qfp_t)((int)-div);
-
-    qfp_t result = abs_x - (int_part * abs_y);
-
-    return sign_x * result;
-}
-
-// static const qfp_t _QFOC_PI                = 3.141592653589793f;
-// static const qfp_t _QFOC_SQRT3             = 1.732050807568877f;
-// static const qfp_t _QFOC_SQRT3_BY_3        = 0.577350269189626f;
-// static const qfp_t _QFOC_3_BY_2            = 1.5f;
-static const qfp_t _QFOC_ONE_BY_SQRT3 = 0.577350269189626f;
-static const qfp_t _QFOC_TWO_BY_SQRT3 = 1.154700538379252f;
-static const qfp_t _QFOC_SQRT3_BY_2 = 0.866025403784439f;
-static const qfp_t _QFOC_2_BY_3 = 0.666666666666667f;
-
-static inline qfp_t _abs(qfp_t x)
+static inline fp_t abs_(fp_t x)
 {
     return (x >= 0) ? x : -x;
 }
 
-static inline qfp_t _max(qfp_t x, qfp_t y)
+/* memset replacement, avoids linking against libc */
+static void *memset_(void *dest, int c, uint32_t n)
 {
-    return (x >= y) ? x : y;
+    uint8_t *p = (uint8_t *)dest;
+
+    while(n--) {
+        *p++ = (uint8_t)c;
+    }
+    return dest;
 }
 
-static inline qfp_t _min(qfp_t x, qfp_t y)
+/* fmod replacement, result keeps the sign of x */
+static inline fp_t fmodf_(fp_t x, fp_t y)
 {
-    return (x <= y) ? x : y;
+    if(y == 0) {
+        return NAN;
+    }
+    return x - (fp_t)(int)(x / y) * y;
 }
 
-#define _DEG2RAD (0.017453292519943295769236907684886f)
+/* Normalize an angle into the range [0, 360) degrees */
+static inline fp_t deg_norm_(fp_t deg)
+{
+    deg = fmodf_(deg, 360.0f);
+    return (deg < 0) ? deg + 360.0f : deg;
+}
 
-static const qfp_t _fast_sin_table[91] = {
+static const fp_t QFOC_ONE_BY_SQRT3_ = 0.577350269189626f; /* 1 / sqrt(3) */
+static const fp_t QFOC_TWO_BY_SQRT3_ = 1.154700538379252f; /* 2 / sqrt(3) */
+static const fp_t QFOC_SQRT3_BY_2_ = 0.866025403784439f;   /* sqrt(3) / 2 */
+static const fp_t QFOC_2_BY_3_ = 0.666666666666667f;       /* 2 / 3       */
+
+// clang-format off
+static const fp_t fast_sin_table_[91] = {
     0.0,           0.017452406,   0.034899497,   0.052335956,   0.069756474,
     0.087155743,   0.104528463,   0.121869343,   0.139173101,   0.156434465,
     0.173648178,   0.190809,      0.207911,      0.224951,      0.241922,
@@ -121,96 +73,70 @@ static const qfp_t _fast_sin_table[91] = {
     0.996195,      0.997564,      0.99863,       0.999391,      0.999848,
     1.0
 };
+// clang-format on
 
-static qfp_t _fatan2(qfp_t y, qfp_t x)
+static fp_t sin_(fp_t deg)
 {
-    // a := min (|x|, |y|) / max (|x|, |y|)
-    qfp_t abs_y = _abs(y);
-    qfp_t abs_x = _abs(x);
-    // inject FLT_MIN in denominator to avoid division by zero
-    qfp_t a = _min(abs_x, abs_y) / (_max(abs_x, abs_y) + 1.17549e-38);
-    // s := a * a
-    qfp_t s = a * a;
-    // r := ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a
-    qfp_t r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
-    // if |y| > |x| then r := 1.57079637 - r
-    if(abs_y > abs_x) {
-        r = 1.57079637f - r;
+    /* First map deg into [0, 360) so negative angles are handled too */
+    deg = deg_norm_(deg);
+
+    fp_t sign = 1.0f;
+    /* Fold into [0, 180] with sin(x) = -sin(x - 180) */
+    if(deg > 180.0f) {
+        deg -= 180.0f;
+        sign = -1.0f;
     }
-    // if x < 0 then r := 3.14159274 - r
-    if(x < 0) {
-        r = 3.14159274f - r;
-    }
-    // if y < 0 then r := -r
-    if(y < 0) {
-        r = -r;
+    /* Fold into [0, 90] with sin(x) = sin(180 - x) */
+    if(deg > 90.0f) {
+        deg = 180.0f - deg;
     }
 
-    return r;
-}
-
-static qfp_t _fsin(qfp_t deg)
-{
-    deg = _fmodf(deg, 360);
-
-    int sign = 1;
-    // Use the periodic symmetry of sin
-    if(deg > 180) {
-        deg -= 180;
-        sign = -1;
+    /* Lookup-table interpolation, 1 deg resolution */
+    int index = (int)deg;
+    if(index >= 90) { /* deg == 90 exactly, table index would be 91 */
+        return sign * fast_sin_table_[90];
     }
-    if(deg > 90) {
-        deg = 180 - deg;
-    }
-
-    // Calculate the lookup table index and interpolation factor
-    int index = (int)deg;  // 1° resolution
-    if(index >= 90) {
-        return sign * _fast_sin_table[90];
-    }
-    qfp_t fraction = deg - index;
-
-    qfp_t sin_val = _fast_sin_table[index] * (1 - fraction) + _fast_sin_table[index + 1] * fraction;
+    fp_t fraction = deg - index;
+    fp_t sin_val = fast_sin_table_[index] * (1.0f - fraction) + fast_sin_table_[index + 1] * fraction;
     return sign * sin_val;
 }
 
-static inline qfp_t _fcos(qfp_t deg)
+static inline fp_t cos_(fp_t deg)
 {
-    return _fsin(deg + 90);
+    return sin_(deg + 90);
 }
 
-static inline qfp_t _fsqrt(qfp_t x)
+static inline fp_t sqrt_(fp_t x)
 {
+    /* Fast inverse-square-root trick; guard degenerate inputs */
+    if(x <= 0) {
+        return 0;
+    }
     union {
-        qfp_t f;
+        fp_t f;
         int i;
     } conv;
-    qfp_t x2;
-    x2 = x * 0.5f;
+    fp_t x2 = x * 0.5f;
     conv.f = x;
     conv.i = 0x5f3504f3 - (conv.i >> 1);
     x = conv.f;
-    x = x * (1.5f - (x2 * x * x)); // 1st iteration
-    x = x * (1.5f - (x2 * x * x)); // 2nd iteration
-
+    x = x * (1.5f - (x2 * x * x)); // 1st Newton iteration
+    x = x * (1.5f - (x2 * x * x)); // 2nd Newton iteration
     return 1 / x;
 }
 
-static int _svm(qfp_t alpha, qfp_t beta, qfp_t *ta, qfp_t *tb, qfp_t *tc)
+static int svm_(fp_t alpha, fp_t beta, fp_t *ta, fp_t *tb, fp_t *tc)
 {
-    if(!ta || !tb || !tc) {
-        return -1;
-    }
     uint8_t sector = 0;
     if(beta >= 0) {
         if(alpha >= 0) {
-            if(alpha < beta * _QFOC_ONE_BY_SQRT3) {
+            if(alpha < beta * QFOC_ONE_BY_SQRT3_) {
                 sector = 2;
             } else {
                 sector = 1;
             }
         } else {
-            if(alpha < -beta * _QFOC_ONE_BY_SQRT3) {
+            if(alpha < -beta * QFOC_ONE_BY_SQRT3_) {
                 sector = 3;
             } else {
                 sector = 2;
@@ -218,60 +144,59 @@ static int _svm(qfp_t alpha, qfp_t beta, qfp_t *ta, qfp_t *tb, qfp_t *tc)
         }
     } else {
         if(alpha >= 0) {
-            if(alpha < -beta * _QFOC_ONE_BY_SQRT3) {
+            if(alpha < -beta * QFOC_ONE_BY_SQRT3_) {
                 sector = 5;
             } else {
                 sector = 6;
             }
         } else {
-            if(alpha < beta * _QFOC_ONE_BY_SQRT3) {
+            if(alpha < beta * QFOC_ONE_BY_SQRT3_) {
                 sector = 4;
-
             } else {
                 sector = 5;
             }
         }
     }
-    qfp_t t1 = 0, t2 = 0;
+    fp_t t1 = 0, t2 = 0;
     switch(sector) {
     case 1:
-        t1 = alpha - _QFOC_ONE_BY_SQRT3 * beta;
-        t2 = _QFOC_TWO_BY_SQRT3 * beta;
+        t1 = alpha - QFOC_ONE_BY_SQRT3_ * beta;
+        t2 = QFOC_TWO_BY_SQRT3_ * beta;
         *ta = (1 - t1 - t2) * 0.5f;
         *tb = *ta + t1;
         *tc = *tb + t2;
         break;
     case 2:
-        t1 = alpha + _QFOC_ONE_BY_SQRT3 * beta;
-        t2 = -alpha + _QFOC_ONE_BY_SQRT3 * beta;
+        t1 = alpha + QFOC_ONE_BY_SQRT3_ * beta;
+        t2 = -alpha + QFOC_ONE_BY_SQRT3_ * beta;
         *tb = (1 - t1 - t2) * 0.5f;
         *ta = *tb + t2;
         *tc = *ta + t1;
         break;
     case 3:
-        t1 = _QFOC_TWO_BY_SQRT3 * beta;
-        t2 = -alpha - _QFOC_ONE_BY_SQRT3 * beta;
+        t1 = QFOC_TWO_BY_SQRT3_ * beta;
+        t2 = -alpha - QFOC_ONE_BY_SQRT3_ * beta;
         *tb = (1 - t1 - t2) * 0.5f;
         *tc = *tb + t1;
         *ta = *tc + t2;
         break;
     case 4:
-        t1 = -alpha + _QFOC_ONE_BY_SQRT3 * beta;
-        t2 = -_QFOC_TWO_BY_SQRT3 * beta;
+        t1 = -alpha + QFOC_ONE_BY_SQRT3_ * beta;
+        t2 = -QFOC_TWO_BY_SQRT3_ * beta;
         *tc = (1 - t1 - t2) * 0.5f;
         *tb = *tc + t2;
         *ta = *tb + t1;
         break;
     case 5:
-        t1 = -alpha - _QFOC_ONE_BY_SQRT3 * beta;
-        t2 = alpha - _QFOC_ONE_BY_SQRT3 * beta;
+        t1 = -alpha - QFOC_ONE_BY_SQRT3_ * beta;
+        t2 = alpha - QFOC_ONE_BY_SQRT3_ * beta;
         *tc = (1 - t1 - t2) * 0.5f;
         *ta = *tc + t1;
         *tb = *ta + t2;
         break;
     case 6:
-        t1 = -_QFOC_TWO_BY_SQRT3 * beta;
-        t2 = alpha + _QFOC_ONE_BY_SQRT3 * beta;
+        t1 = -QFOC_TWO_BY_SQRT3_ * beta;
+        t2 = alpha + QFOC_ONE_BY_SQRT3_ * beta;
         *ta = (1 - t1 - t2) * 0.5f;
         *tc = *ta + t2;
         *tb = *tc + t1;
@@ -285,147 +210,129 @@ static int _svm(qfp_t alpha, qfp_t beta, qfp_t *ta, qfp_t *tb, qfp_t *tc)
     return sector;
 }
 
-static inline int _clarke_transform(qfp_t a, qfp_t b, qfp_t c, qfp_t *alpha, qfp_t *beta)
+/* Clarke/Park transforms, amplitude invariant (alpha-beta gain is 2/3) */
+static inline void clarke_transform_(fp_t a, fp_t b, fp_t c, fp_t *alpha, fp_t *beta)
 {
-    if(!alpha || !beta) {
+    *alpha = (a - 0.5f * (b + c)) * QFOC_2_BY_3_;
+    *beta = QFOC_SQRT3_BY_2_ * (b - c) * QFOC_2_BY_3_;
+}
+
+static inline void park_transform_(fp_t alpha, fp_t beta, fp_t edegree, fp_t *q, fp_t *d)
+{
+    *q = beta * cos_(edegree) - alpha * sin_(edegree);
+    *d = alpha * cos_(edegree) + beta * sin_(edegree);
+}
+
+static inline void ipark_transform_(fp_t q, fp_t d, fp_t edegree, fp_t *alpha, fp_t *beta)
+{
+    *alpha = d * cos_(edegree) - q * sin_(edegree);
+    *beta = d * sin_(edegree) + q * cos_(edegree);
+}
+
+/*
+ * dq voltage -> duty cycle SVM.
+ * The voltage is clamped into the vbus hexagon and scaled by sqrt(3)/2 so a
+ * full-scale (vbus) command maps to the linear modulation range.
+ * Returns the SVM sector (1..6), or -1 when the output cannot be driven.
+ */
+static int svm_calc_(fp_t vbus, fp_t vq, fp_t vd, fp_t edegree, fp_t *ta, fp_t *tb, fp_t *tc)
+{
+    if(vbus <= 0) {
+        *ta = *tb = *tc = 0;
         return -1;
     }
-    *alpha = (a - 0.5f * (b + c)) * _QFOC_2_BY_3;
-    *beta = (_QFOC_SQRT3_BY_2 * (b - c)) * _QFOC_2_BY_3;
+    fp_t alpha, beta;
+    vq = clamp_(vq, -vbus, vbus);
+    vd = clamp_(vd, -vbus, vbus);
+    ipark_transform_(QFOC_SQRT3_BY_2_ * (vq / vbus), QFOC_SQRT3_BY_2_ * (vd / vbus), edegree, &alpha, &beta);
+    return svm_(alpha, beta, ta, tb, tc);
+}
+
+/* Clamp a duty cycle into [0, 1] and scale it into a PWM compare value */
+static inline uint16_t duty2pwm_(fp_t duty, uint16_t pwm_max)
+{
+    return (uint16_t)(clamp_(duty, 0.0f, 1.0f) * pwm_max);
+}
+
+/* Write a zero PWM result both into the foc object and the output pointers */
+static void pwm_zero_(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+{
+    foc->pwma = foc->pwmb = foc->pwmc = 0;
+    *pwma = *pwmb = *pwmc = 0;
+}
+
+/* Run the SVM output stage of an already checked, enabled foc object */
+static int foc_svm_(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+{
+    fp_t ta, tb, tc;
+    int sector = svm_calc_(foc->vbus, foc->vq, foc->vd, foc->edegree, &ta, &tb, &tc);
+
+    if(sector < 0) {
+        pwm_zero_(foc, pwma, pwmb, pwmc);
+        return -1;
+    }
+    foc->sector = (uint8_t)sector;
+    foc->pwma = duty2pwm_(ta, foc->pwm_max);
+    foc->pwmb = duty2pwm_(tb, foc->pwm_max);
+    foc->pwmc = duty2pwm_(tc, foc->pwm_max);
+    *pwma = foc->pwma;
+    *pwmb = foc->pwmb;
+    *pwmc = foc->pwmc;
     return 0;
 }
 
-static inline int _iclarke_transform(qfp_t alpha, qfp_t beta, qfp_t *a, qfp_t *b, qfp_t *c)
+/* All motor parameters must be valid before FOC can run */
+static int motor_param_check_(const QFocMotor *motor)
 {
-    if(!a || !b || !c) {
+    if(motor->gear_ratio <= 0 || motor->poles_pairs < 1 || motor->rated_current <= 0 || motor->rated_voltage <= 0 ||
+       motor->kt <= 0) {
         return -1;
     }
-    *a = alpha;
-    *b = -0.5 * alpha + _QFOC_SQRT3_BY_2 * beta;
-    *c = -0.5 * alpha - _QFOC_SQRT3_BY_2 * beta;
     return 0;
 }
 
-static inline int _park_transform(qfp_t alpha, qfp_t beta, qfp_t edegree, qfp_t *q, qfp_t *d)
-{
-    if(!q || !d) {
-        return -1;
-    }
-    *q = -alpha * _fsin(edegree) + beta * _fcos(edegree);
-    *d = alpha * _fcos(edegree) + beta * _fsin(edegree);
-    return 0;
-}
-
-static inline int _ipark_transform(qfp_t q, qfp_t d, qfp_t edegree, qfp_t *alpha, qfp_t *beta)
-{
-    if(!alpha || !beta) {
-        return -1;
-    }
-    *alpha = d * _fcos(edegree) - q * _fsin(edegree);
-    *beta = d * _fsin(edegree) + q * _fcos(edegree);
-    return 0;
-}
-
-static int _svm_calc(qfp_t vbus, qfp_t vq, qfp_t vd, qfp_t edegree, qfp_t *ta, qfp_t *tb, qfp_t *tc)
-{
-    if(!ta || !tb || !tc) {
-        return -1;
-    }
-    qfp_t alpha, beta;
-    vq = (vq > vbus) ? vbus : ((vq < -vbus) ? -vbus : vq);
-    vd = (vd > vbus) ? vbus : ((vd < -vbus) ? -vbus : vd);
-    qfp_t _vq = (vq / vbus) * _QFOC_SQRT3_BY_2;
-    qfp_t _vd = (vd / vbus) * _QFOC_SQRT3_BY_2;
-    _ipark_transform(_vq, _vd, edegree, &alpha, &beta);
-    return _svm(alpha, beta, ta, tb, tc);
-}
-
-
-
-int qfoc_init(QFocObj *foc, PmsmMotor *motor, uint32_t samptime, uint16_t pwm_max, qfp_t vbus_max, qfp_t cc_max, qfp_t ap_max, qfp_t phase_cur_max, qfp_t vel_max, qfp_t pos_max, qfp_t pos_min)
+int qfoc_init(QFoc *foc,
+              QFocMotor *motor,
+              uint32_t samptime,
+              uint16_t pwm_max,
+              fp_t vbus_max,
+              fp_t cc_max,
+              fp_t power_max,
+              fp_t phase_cur_max,
+              fp_t vel_max,
+              fp_t pos_max,
+              fp_t pos_min)
 {
     if(!foc || !motor) {
         return -1;
     }
-    int ret = 0;
-    _memset(foc, 0, sizeof(QFocObj));
+    memset_(foc, 0, sizeof(QFoc));
     foc->motor = motor;
-    if(foc->motor->gear_ratio <= 0) {
-        foc->motor->gear_ratio = 1;
-        foc->status = QFOC_STATUS_ERROR;
-        foc->err = QFOC_ERR_MOTOR_PARAM;;
-        ret = -1;
-    }
-    if(foc->motor->poles_pairs < 1) {
-        foc->motor->poles_pairs = 1;
-        foc->status = QFOC_STATUS_ERROR;
-        foc->err = QFOC_ERR_MOTOR_PARAM;;
-        ret = -1;
-    }
-    if(foc->motor->rated_current <= 0) {
-        foc->motor->rated_current = 0;
-        foc->status = QFOC_STATUS_ERROR;
-        foc->err = QFOC_ERR_MOTOR_PARAM;;
-        ret = -1;
-    }
-    if(foc->motor->rated_voltage <= 0) {
-        foc->motor->rated_voltage = 0;
-        foc->status = QFOC_STATUS_ERROR;
-        foc->err = QFOC_ERR_MOTOR_PARAM;;
-        ret = -1;
-    }
-    if(foc->motor->kt <= 0) {
-        foc->motor->kt = 0;
-        foc->status = QFOC_STATUS_ERROR;
-        foc->err = QFOC_ERR_MOTOR_PARAM;
-        ret = -1;
-    }
-    foc->cc_max = cc_max;
-    foc->ap_max = ap_max;
-    foc->samp_time = samptime;
+    foc->samp_time = (samptime > 0) ? samptime : 1;
     foc->pwm_max = pwm_max;
     foc->vbus_max = vbus_max;
+    foc->cc_max = cc_max;
+    foc->power_max = power_max;
     foc->vel_max = vel_max;
     foc->pos_max = pos_max;
     foc->pos_min = pos_min;
+
+    if(motor_param_check_(motor) != 0) {
+        foc->status = QFOC_STATUS_ERROR;
+        foc->err = QFOC_ERR_MOTOR_PARAM;
+        return -1;
+    }
     if(phase_cur_max <= 0) {
         foc->phase_cur_max = 0;
         foc->status = QFOC_STATUS_ERROR;
         foc->err = QFOC_ERR_IMAX_NOT_SET;
-        ret = -1;
-    }
-    return ret;
-}
-
-int qfoc_ictrl_set(QFocObj *foc, QFocController controller)
-{
-    if(!foc || !controller) {
         return -1;
     }
-
-    foc->iloopc = controller;
+    foc->phase_cur_max = phase_cur_max;
     return 0;
 }
 
-int qfoc_pctrl_set(QFocObj *foc, QFocController controller)
-{
-    if(!foc || !controller) {
-        return -1;
-    }
-    foc->ploopc = controller;
-    return 0;
-}
-
-int qfoc_vctrl_set(QFocObj *foc, QFocController controller)
-{
-    if(!foc || !controller) {
-        return -1;
-    }
-    foc->vloopc = controller;
-    return 0;
-}
-
-int qfoc_controller_set(QFocObj *foc, QFocController iloop, QFocController vloop, QFocController ploop)
+int qfoc_controller_set(QFoc *foc, QFocController iloop, QFocController vloop, QFocController ploop)
 {
     if(!foc) {
         return -1;
@@ -436,7 +343,7 @@ int qfoc_controller_set(QFocObj *foc, QFocController iloop, QFocController vloop
     return 0;
 }
 
-int qfoc_ena(QFocObj *foc, QFocEnable ena)
+int qfoc_ena(QFoc *foc, QFocEnable ena)
 {
     if(!foc) {
         return -1;
@@ -455,7 +362,7 @@ int qfoc_ena(QFocObj *foc, QFocEnable ena)
     return 0;
 }
 
-int qfoc_vbus_update(QFocObj *foc, qfp_t vbus)
+int qfoc_vbus_update(QFoc *foc, fp_t vbus)
 {
     if(!foc) {
         return -1;
@@ -469,282 +376,287 @@ int qfoc_vbus_update(QFocObj *foc, qfp_t vbus)
     return 0;
 }
 
-int qfoc_iabc_update(QFocObj *foc, qfp_t ia, qfp_t ib, qfp_t ic)
+int qfoc_iabc_update(QFoc *foc, fp_t ia, fp_t ib, fp_t ic)
 {
     if(!foc) {
         return -1;
     }
-    qfp_t alpha, beta;
     foc->ia = ia;
     foc->ib = ib;
     foc->ic = ic;
 
-    if((_abs(ia) > foc->phase_cur_max) || (_abs(ib) > foc->phase_cur_max) || (_abs(ic) > foc->phase_cur_max)) {
+    if((abs_(ia) > foc->phase_cur_max) || (abs_(ib) > foc->phase_cur_max) || (abs_(ic) > foc->phase_cur_max)) {
         foc->err = QFOC_ERR_OIMAX;
         return -1;
     }
 
-    _clarke_transform(ia, ib, ic, &alpha, &beta);
-    foc->ibus = _fsqrt(foc->iq * foc->iq + foc->id * foc->id);
+    /* abc -> alpha-beta -> dq, using the electrical angle of this sample */
+    fp_t alpha, beta;
+    clarke_transform_(ia, ib, ic, &alpha, &beta);
+    park_transform_(alpha, beta, foc->edegree, &foc->iq, &foc->id);
+    foc->ibus = sqrt_(foc->iq * foc->iq + foc->id * foc->id); /* phase current magnitude */
 
+    /* Average the continuous current and the electrical power over samp_time samples */
     if(foc->samp_cnt++ >= foc->samp_time) {
-        foc->cc = foc->cc_integ / foc->samp_time;
-        foc->ap = foc->ap_integ / foc->samp_time;
-        if(foc->cc > foc->cc_max) {
+        foc->cc = foc->cc_accum / foc->samp_time;
+        foc->power = foc->power_accum / foc->samp_time;
+        if((foc->cc_max != QFOC_NOLIMIT) && (foc->cc > foc->cc_max)) {
             foc->err = QFOC_ERR_OIMAX;
         }
-        if((foc->ap > foc->ap_max) && (foc->ap_max != QFOC_UNLIMITED)) {
+        if((foc->power_max != QFOC_NOLIMIT) && (foc->power > foc->power_max)) {
             foc->err = QFOC_ERR_OPWR;
         }
-        
         foc->samp_cnt = 0;
-        foc->cc_integ = 0;
-        foc->ap_integ = 0;
+        foc->cc_accum = 0;
+        foc->power_accum = 0;
     } else {
-        foc->ap_integ += 1.5 * (foc->vq * foc->iq + foc->vd * foc->id);
-        foc->cc_integ += foc->ibus;
+        foc->cc_accum += foc->ibus;
+        foc->power_accum += 1.5f * (foc->vq * foc->iq + foc->vd * foc->id);
     }
-
-    _park_transform(alpha, beta, foc->edegree, &foc->iq, &foc->id);
-    
     return 0;
 }
 
-int qfoc_vel_update(QFocObj *foc, qfp_t vel)
+int qfoc_vel_update(QFoc *foc, fp_t vel)
 {
     if(!foc) {
         return -1;
     }
     foc->vel = vel;
-    if(foc->vel_max != QFOC_UNLIMITED) {
-        if((vel > foc->vel_max) || (vel < -foc->vel_max)) {
-            foc->err = QFOC_ERR_OVMAX;
-            return -1;
-        }
+    if((foc->vel_max != QFOC_NOLIMIT) && (abs_(vel) > foc->vel_max)) {
+        foc->err = QFOC_ERR_OVMAX;
+        return -1;
     }
     return 0;
 }
 
-int qfoc_epos_update(QFocObj *foc, qfp_t epos)
+int qfoc_epos_update(QFoc *foc, fp_t epos)
 {
-    if(!foc || !foc->motor || (foc->motor->gear_ratio <= 0)) {
+    if(!foc) {
+        return -1;
+    }
+    if(!foc->motor || (foc->motor->gear_ratio <= 0)) {
         foc->status = QFOC_STATUS_ERROR;
         foc->err = QFOC_ERR_MOTOR_PARAM;
         return -1;
     }
     foc->epos = epos;
     foc->pos = epos / foc->motor->gear_ratio;
+    foc->edegree = deg_norm_(epos * foc->motor->poles_pairs);
 
-    if((foc->pos_max != QFOC_UNLIMITED) || (foc->pos_min != QFOC_UNLIMITED)) {
-        if((foc->pos > foc->pos_max) || (foc->pos < foc->pos_min)) {
-            if(foc->pos > foc->pos_max) {
-                foc->err = QFOC_ERR_OPMAX;
-            } else {
-                foc->err = QFOC_ERR_OPMIN;
-            }
-            return -1;
-        }
+    if((foc->pos_max != QFOC_NOLIMIT) && (foc->pos > foc->pos_max)) {
+        foc->err = QFOC_ERR_OPMAX;
+        return -1;
     }
-    foc->edegree = _fmodf(epos * foc->motor->poles_pairs, 360);
-    if(foc->edegree < 0) {
-        foc->edegree += 360;
+    if((foc->pos_min != QFOC_NOLIMIT) && (foc->pos < foc->pos_min)) {
+        foc->err = QFOC_ERR_OPMIN;
+        return -1;
     }
     return 0;
 }
 
 /* FOC controller reference input set */
-int qfoc_vqd_set(QFocObj *foc, qfp_t vq, qfp_t vd)
+int qfoc_vqd_set(QFoc *foc, fp_t vq, fp_t vd)
 {
     if(!foc) {
         return -1;
     }
-    foc->vq = _clamp(vq, -foc->vbus, foc->vbus);
-    foc->vd = _clamp(vd, -foc->vbus, foc->vbus);
+    foc->vq = clamp_(vq, -foc->vbus, foc->vbus);
+    foc->vd = clamp_(vd, -foc->vbus, foc->vbus);
     return 0;
 }
 
-int qfoc_iref_set(QFocObj *foc, qfp_t iqref, qfp_t idref)
+int qfoc_iref_set(QFoc *foc, fp_t iqref, fp_t idref)
 {
     if(!foc) {
         return -1;
     }
-    foc->iqref = _clamp(iqref, -foc->phase_cur_max, foc->phase_cur_max);
-    foc->idref = _clamp(idref, -foc->phase_cur_max, foc->phase_cur_max);
+    foc->iqref = clamp_(iqref, -foc->phase_cur_max, foc->phase_cur_max);
+    foc->idref = clamp_(idref, -foc->phase_cur_max, foc->phase_cur_max);
     return 0;
 }
 
-int qfoc_vref_set(QFocObj *foc, qfp_t vref)
+int qfoc_vref_set(QFoc *foc, fp_t vref)
 {
     if(!foc) {
         return -1;
     }
-    if(foc->vel_max != QFOC_UNLIMITED) {
-        foc->vref = _clamp(vref, -foc->vel_max, foc->vel_max);
+    if(foc->vel_max != QFOC_NOLIMIT) {
+        foc->vref = clamp_(vref, -foc->vel_max, foc->vel_max);
     } else {
         foc->vref = vref;
     }
     return 0;
 }
 
-int qfoc_pref_set(QFocObj *foc, qfp_t pref)
+int qfoc_pref_set(QFoc *foc, fp_t pref)
 {
     if(!foc) {
         return -1;
     }
-    if((foc->pos_max == QFOC_UNLIMITED) && (foc->pos_min == QFOC_UNLIMITED)) {
-        foc->pref = pref;
-    } else {
-        foc->pref = _clamp(pref, foc->pos_min, foc->pos_max);
+    if((foc->pos_max != QFOC_NOLIMIT) && (pref > foc->pos_max)) {
+        pref = foc->pos_max;
     }
+    if((foc->pos_min != QFOC_NOLIMIT) && (pref < foc->pos_min)) {
+        pref = foc->pos_min;
+    }
+    foc->pref = pref;
     return 0;
 }
 
-int qfoc_compel_exec(qfp_t vbus, qfp_t vq, qfp_t vd, qfp_t edegree, uint16_t pwm_max, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+int qfoc_compel_exec(fp_t vbus,
+                     fp_t vq,
+                     fp_t vd,
+                     fp_t edegree,
+                     uint16_t pwm_max,
+                     uint16_t *pwma,
+                     uint16_t *pwmb,
+                     uint16_t *pwmc)
 {
-    qfp_t ta, tb, tc;
+    if(!pwma || !pwmb || !pwmc) {
+        return -1;
+    }
+    fp_t ta, tb, tc;
+    int sector = svm_calc_(vbus, vq, vd, edegree, &ta, &tb, &tc);
 
-    edegree = _fmodf(edegree, 360);
-    edegree = (edegree < 0) ? edegree + 360 : edegree;
-
-    int sector = _svm_calc(vbus, vq, vd, edegree, &ta, &tb, &tc);
-    *pwma = (uint16_t)(ta * pwm_max);
-    *pwmb = (uint16_t)(tb * pwm_max);
-    *pwmc = (uint16_t)(tc * pwm_max);
+    if(sector < 0) {
+        *pwma = *pwmb = *pwmc = 0;
+        return -1;
+    }
+    *pwma = duty2pwm_(ta, pwm_max);
+    *pwmb = duty2pwm_(tb, pwm_max);
+    *pwmc = duty2pwm_(tc, pwm_max);
     return sector;
 }
 
-int qfoc_oloop_exec(QFocObj *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+int qfoc_oloop_exec(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
 {
-    if(!foc) {
+    if(!foc || !pwma || !pwmb || !pwmc) {
         return -1;
     }
-    qfp_t ta, tb, tc;
-
     if(foc->status != QFOC_STATUS_RUNNING) {
-        *pwma = 0;
-        *pwmb = 0;
-        *pwmc = 0;
+        pwm_zero_(foc, pwma, pwmb, pwmc);
         return -1;
     }
     if(foc->err != QFOC_ERR_NONE) {
         foc->status = QFOC_STATUS_ERROR;
-        *pwma = 0;
-        *pwmb = 0;
-        *pwmc = 0;
+        pwm_zero_(foc, pwma, pwmb, pwmc);
         return -1;
     }
-
-    foc->sector = _svm_calc(foc->vbus, foc->vq, foc->vd, foc->edegree, &ta, &tb, &tc);
-    foc->pwma = (uint16_t)(ta * foc->pwm_max);
-    foc->pwmb = (uint16_t)(tb * foc->pwm_max);
-    foc->pwmc = (uint16_t)(tc * foc->pwm_max);
-
-    *pwma = foc->pwma;
-    *pwmb = foc->pwmb;
-    *pwmc = foc->pwmc;
-    return 0;
+    return foc_svm_(foc, pwma, pwmb, pwmc);
 }
 
 /* FOC current loop control */
-int qfoc_iloop_exec(QFocObj *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+int qfoc_iloop_exec(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
 {
-    if(!foc || !foc->iloopc) {
+    if(!foc || !pwma || !pwmb || !pwmc || !foc->iloopc) {
         return -1;
     }
-    qfp_t ta, tb, tc;
-
     if(foc->status != QFOC_STATUS_RUNNING) {
-        *pwma = 0;
-        *pwmb = 0;
-        *pwmc = 0;
-        return 0;
+        pwm_zero_(foc, pwma, pwmb, pwmc);
+        return -1;
     }
     if(foc->err != QFOC_ERR_NONE) {
         foc->status = QFOC_STATUS_ERROR;
-        *pwma = 0;
-        *pwmb = 0;
-        *pwmc = 0;
+        pwm_zero_(foc, pwma, pwmb, pwmc);
         return -1;
     }
     QFocOutput output = { 0 };
-    QFocError err = foc->iloopc(foc, &output);
+    QFocErrCode err = foc->iloopc(foc, &output);
 
     if(err != QFOC_ERR_NONE) {
         foc->status = QFOC_STATUS_ERROR;
         foc->err = err;
-        *pwma = 0;
-        *pwmb = 0;
-        *pwmc = 0;
+        pwm_zero_(foc, pwma, pwmb, pwmc);
         return -1;
     }
-
-    foc->sector = _svm_calc(foc->vbus, output.vq, output.vd, foc->edegree, &ta, &tb, &tc);
-    foc->pwma = (uint16_t)(ta * foc->pwm_max);
-    foc->pwmb = (uint16_t)(tb * foc->pwm_max);
-    foc->pwmc = (uint16_t)(tc * foc->pwm_max);
-
-    *pwma = foc->pwma > foc->pwm_max ? foc->pwm_max : foc->pwma;
-    *pwmb = foc->pwmb > foc->pwm_max ? foc->pwm_max : foc->pwmb;
-    *pwmc = foc->pwmc > foc->pwm_max ? foc->pwm_max : foc->pwmc;
-    return 0;
+    /* Keep the dq voltage actually commanded (clamped), used for power monitor */
+    foc->vq = clamp_(output.vq, -foc->vbus, foc->vbus);
+    foc->vd = clamp_(output.vd, -foc->vbus, foc->vbus);
+    return foc_svm_(foc, pwma, pwmb, pwmc);
 }
 
-/* FOC velocity/position current double loop pid control */
-int qfoc_vloop_exec(QFocObj *foc)
+/* FOC velocity loop: controller outputs either a current reference
+ * (QFOC_OUT_TO_ILOOP) or a voltage reference (QFOC_OUT_TO_OLOOP) */
+int qfoc_vloop_exec(QFoc *foc)
 {
     if(!foc || !foc->vloopc) {
         return -1;
     }
+    if(foc->status != QFOC_STATUS_RUNNING) {
+        return -1;
+    }
     QFocOutput output = { 0 };
-    foc->err = foc->vloopc(foc, &output);
+    QFocErrCode err = foc->vloopc(foc, &output);
 
+    if(err != QFOC_ERR_NONE) {
+        foc->status = QFOC_STATUS_ERROR;
+        foc->err = err;
+        return -1;
+    }
     if(output.to == QFOC_OUT_TO_ILOOP) {
         foc->iqref = output.iqref;
         foc->idref = output.idref;
     } else if(output.to == QFOC_OUT_TO_OLOOP) {
-        foc->vq = output.vq;
-        foc->vd = output.vd;
+        foc->vq = clamp_(output.vq, -foc->vbus, foc->vbus);
+        foc->vd = clamp_(output.vd, -foc->vbus, foc->vbus);
     } else {
+        foc->status = QFOC_STATUS_ERROR;
         foc->err = QFOC_ERR_LOOP_OUTPUT;
         return -1;
     }
-
     return 0;
 }
 
-int qfoc_ploop_exec(QFocObj *foc)
+/* FOC position loop: controller can target the velocity loop, the current
+ * loop or feed a voltage reference straight to the open-loop stage */
+int qfoc_ploop_exec(QFoc *foc)
 {
     if(!foc || !foc->ploopc) {
         return -1;
     }
+    if(foc->status != QFOC_STATUS_RUNNING) {
+        return -1;
+    }
     QFocOutput output = { 0 };
-    foc->err = foc->ploopc(foc, &output);
+    QFocErrCode err = foc->ploopc(foc, &output);
 
+    if(err != QFOC_ERR_NONE) {
+        foc->status = QFOC_STATUS_ERROR;
+        foc->err = err;
+        return -1;
+    }
     if(output.to == QFOC_OUT_TO_VLOOP) {
         foc->vref = output.vref;
     } else if(output.to == QFOC_OUT_TO_ILOOP) {
         foc->iqref = output.iqref;
         foc->idref = output.idref;
     } else if(output.to == QFOC_OUT_TO_OLOOP) {
-        foc->vq = output.vq;
-        foc->vd = output.vd;
+        foc->vq = clamp_(output.vq, -foc->vbus, foc->vbus);
+        foc->vd = clamp_(output.vd, -foc->vbus, foc->vbus);
     } else {
+        foc->status = QFOC_STATUS_ERROR;
         foc->err = QFOC_ERR_LOOP_OUTPUT;
         return -1;
     }
     return 0;
 }
 
-int qfoc_axis_align(QFocObj *foc, qfp_t vdmax, qfp_t pref, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
+int qfoc_axis_align(QFoc *foc, fp_t vdmax, fp_t pref, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc)
 {
-    if(!foc || !pwma || !pwmb || !pwmc) {
+    if(!foc || !foc->motor || !pwma || !pwmb || !pwmc) {
         return -1;
     }
-    qfp_t ta, tb, tc;
-    qfp_t edegree = _fmodf(pref * foc->motor->poles_pairs, 360);
-    foc->sector = _svm_calc(foc->vbus, 0, vdmax, edegree, &ta, &tb, &tc);
-    *pwma = (uint16_t)(ta * foc->pwm_max);
-    *pwmb = (uint16_t)(tb * foc->pwm_max);
-    *pwmc = (uint16_t)(tc * foc->pwm_max);
+    fp_t ta, tb, tc;
+    fp_t edegree = deg_norm_(pref * foc->motor->poles_pairs);
+    int sector = svm_calc_(foc->vbus, 0, vdmax, edegree, &ta, &tb, &tc);
+
+    if(sector < 0) {
+        *pwma = *pwmb = *pwmc = 0;
+        return -1;
+    }
+    foc->sector = (uint8_t)sector;
+    *pwma = duty2pwm_(ta, foc->pwm_max);
+    *pwmb = duty2pwm_(tb, foc->pwm_max);
+    *pwmc = duty2pwm_(tc, foc->pwm_max);
     return 0;
 }
