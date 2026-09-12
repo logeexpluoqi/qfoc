@@ -1,10 +1,102 @@
 /**
  * Author: luoqi
- * Created Date: 2024-08-02 10:15:21
- * Last Modified: 2026-09-04 23:58:57
+ * Created Date: 2026-09-11 00:34:40
+ * Last Modified: 2026-09-13 01:05:34
  * Modified By: luoqi at <**@****>
- * Copyright (c) 2025 <*****>
+ * Copyright (c) 2026 <*****>
  * Description:
+ *
+ * @brief Complete FOC (Field-Oriented Control) framework built on qfoc_base.
+ *
+ * qfoc is the highest level of the QFOC stack. It turns the minimal current loop
+ * of qfoc_base into a full motor controller by adding a cascaded control
+ * structure, a motor parameter model, safety limits and error reporting:
+ *
+ *   qfoc_core - stateless FOC math (Clarke/Park, SVM). No motor parameters.
+ *   qfoc_base - minimal current loop around qfoc_core. No motor parameters.
+ *   qfoc      - this header. Current + velocity + position cascade, motor
+ *               parameters, limits and errors.
+ *
+ * --- Cascaded control loops ---
+ * The three loops run at increasing rates, from slowest to fastest, and each one
+ * generates the reference of the loop inside it:
+ *
+ *   qfoc_ploop_update()  position error -> velocity reference   (slowest)
+ *   qfoc_vloop_update()  velocity error -> q-axis current ref.
+ *   qfoc_iloop_update()  current loop   -> PWM output           (fastest, ISR)
+ *
+ * Each loop delegates to a user supplied callback in QFocOps and can be used on
+ * its own: a torque application calls qfoc_iloop_update() alone, a speed
+ * application adds qfoc_vloop_update(), a positioning application adds
+ * qfoc_ploop_update(). The loops are therefore opt-in, not mandatory.
+ *
+ * --- User callbacks ---
+ * Every callback in QFocOps receives the same user context that was passed to
+ * qfoc_init() and a read-only view of the relevant state:
+ *   - cur_ctrl and safety observe QFocBaseStates (current-loop signals).
+ *   - vel_ctrl and pos_ctrl observe QFocStates (position/velocity).
+ * The callbacks never see, and cannot modify, the framework's internal state.
+ *
+ * --- Safety and output gating ---
+ * qfoc latches an error and only permits output while QFoc::error is
+ * QFOC_ERROR_NONE. Once tripped, the voltage commands are held at zero until
+ * qfoc_error_clear() is called, so a fault cannot chatter the output stage.
+ *
+ * When ops->safety is NULL the built-in interlock is used: it compares the state
+ * against QFocLimits (bus voltage, phase current, velocity, position and the I²t
+ * thermal integral) and latches the matching QFOC_ERROR_* code. A limit field
+ * <= 0 (or an empty position range) disables that particular check.
+ *
+ * A user supplied safety callback replaces the built-in one. Returning non-zero
+ * both trips the current cycle and latches QFOC_ERROR_SAFETY, so the trip is
+ * not cleared implicitly on the next cycle; a more specific code assigned to
+ * QFoc::error through the user context is preserved instead.
+ *
+ * --- Motor parameters and limits ---
+ * QFocMotor and QFocLimits are immutable configuration tables owned by the
+ * caller; qfoc only keeps const pointers to them. The motor parameters are
+ * consumed by the callbacks (for example for feed-forward decoupling), while the
+ * limits are enforced by the safety interlock described above.
+ *
+ * --- Electrical angle ---
+ * qfoc_iloop_update() takes the electrical angle as an argument instead of
+ * deriving it internally: the mechanical position may refer to either the rotor
+ * or the output shaft (see QFocMotor::GR), so the position-to-angle conversion
+ * is application specific and is left to the caller.
+ *
+ * Example:
+ * @code
+ *   static void my_pwm_set(fp_t va, fp_t vb, fp_t vc) { ... }
+ *   static int my_safety(void *ctx, const QFocBaseStates *s) { ... }
+ *   static int my_cur_ctrl(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd) { ... }
+ *   static int my_vel_ctrl(void *ctx, const QFocStates *s, fp_t *iq) { ... }
+ *   static int my_pos_ctrl(void *ctx, const QFocStates *s, fp_t *vref) { ... }
+ *
+ *   static const QFocMotor  motor  = { .PP = 11, .GR = 1.0f, .Kt = 0.05f, ... };
+ *   static const QFocLimits limits = { .vdc_max = 24.0f, ... };
+ *   static const QFocOps    ops    = {
+ *       .pwm_set  = my_pwm_set,
+ *       .safety   = my_safety,
+ *       .cur_ctrl = my_cur_ctrl,
+ *       .vel_ctrl = my_vel_ctrl,
+ *       .pos_ctrl = my_pos_ctrl,
+ *   };
+ *
+ *   QFoc foc;
+ *   qfoc_init(&foc, &axis, &motor, &ops, &limits);
+ *
+ *   // slow task:
+ *   qfoc_kinematics_update(&foc, pos, vel);
+ *   qfoc_pos_set(&foc, target);
+ *   qfoc_ploop_update(&foc);
+ *   qfoc_vloop_update(&foc);
+ *   // fast task (current-loop ISR):
+ *   qfoc_iloop_update(&foc, vdc, edeg, ia, ib, ic);
+ * @endcode
+ *
+ * @note All angles are electrical angles in degrees, consistent with qfoc_core.
+ * @note qfoc_base_init() is called internally by qfoc_init(); do not call it
+ *       again on the embedded QFocBase.
  */
 
 #ifndef _QFOC_H_
@@ -14,350 +106,294 @@
 extern "C" {
 #endif
 
-#include <stdint.h>
 #include <stddef.h>
+#include "qfoc_base.h"
 
 /**
-   define qfoc float data type,
-   user can redefine thier own float type
-   to guaranty precision
- */
-#ifndef fp_t
-typedef float fp_t;
-#endif
-
-#ifndef NAN
-#define NAN (0.0f / 0.0f)
-#endif
-
-/**
- * @brief: Structure defining the parameters of a PMSM motor.
- * Includes pole pairs, phase resistance, inductance, rated values, and gear ratio.
+ * @brief Motor parameters.
+ * @note  Immutable configuration table owned by the caller; qfoc stores only a
+ *        const pointer to it. Fields marked (required) must always be valid,
+ *        (optional) fields may be left zero when the feature that needs them is
+ *        not used (e.g. feed-forward decoupling needs Rs/Ls/psi).
  */
 typedef struct {
-    uint8_t poles_pairs;   // Number of pole pairs
-    fp_t phase_resistance; // Phase resistance in Ohms
-    fp_t phase_inductance; // Phase inductance in mH
+    /* --- mechanical parameters --- */
+    size_t PP; ///< Number of pole pairs. (required)
+    fp_t GR;   ///< Gear ratio between motor and output shaft. (required, 1.0f if none)
+    fp_t Jm;   ///< Motor inertia, unit: kg·m². (optional)
 
-    fp_t rated_current; // Rated current in Amperes
-    fp_t stall_current; // Stall current in Amperes
-    fp_t rated_torque;  // Rated torque in Nm
-    fp_t stall_torque;  // Stall torque in Nm
-    fp_t rated_voltage; // Rated voltage in Volts
-    fp_t rated_speed;   // Rated speed in RPM
-
-    fp_t kt;         // Torque constant in Nm/A
-    fp_t gear_ratio; // Gear ratio
+    /* --- electrical parameters --- */
+    fp_t Kt;  ///< Torque constant, unit: Nm/A. (required)
+    fp_t Ke;  ///< Back-EMF constant, unit: V·s/rad. (required)
+    fp_t Ls;  ///< Stator phase inductance, unit: H. (optional)
+    fp_t Rs;  ///< Stator phase resistance, unit: Ω. (optional)
+    fp_t psi; ///< Rotor flux linkage, unit: Wb. (optional)
 } QFocMotor;
 
 /**
- * @brief: Enum defining the enable states for FOC control.
- */
-typedef enum {
-    QFOC_DISABLE = 0, // Disable FOC
-    QFOC_ENABLE = 1,  // Enable FOC
-} QFocEnable;
-
-/**
- * @brief: Enum defining the status of the FOC system.
- */
-typedef enum {
-    QFOC_STATUS_IDLE = 0, // Idle state
-    QFOC_STATUS_RUNNING,  // Running state
-    QFOC_STATUS_ERROR,    // Error state
-} QFocStatus;
-
-/**
- * @brief: Enum defining possible errors in the FOC system.
- */
-typedef enum {
-    QFOC_ERR_NONE = 0,           // No error
-    QFOC_ERR_OBJ_NOT_FOUND = -1, // FOC objects not found
-    QFOC_ERR_IMAX_NOT_SET = -2,  // Maximum current limit not set
-    QFOC_ERR_OIMAX = -3,         // Over current limit error
-    QFOC_ERR_OVMAX = -4,         // Over velocity limit error
-    QFOC_ERR_OPMAX = -5,         // Over position max limit error
-    QFOC_ERR_OPMIN = -6,         // Over position min limit error
-    QFOC_ERR_OVBUS = -7,         // Over vbus limit error
-    QFOC_ERR_OPWR = -8,          // Over power limit error
-    QFOC_ERR_MOTOR_PARAM = -9,   // Motor parameter error
-    QFOC_ERR_OITRACK = -10,      // Over current tracking limit error
-    QFOC_ERR_OVTRACK = -11,      // Over velocity tracking limit error
-    QFOC_ERR_OPTRACK = -12,      // Over position tracking limit error
-    QFOC_ERR_PHASE = -13,        // Phase error
-    QFOC_ERR_LOOP_OUTPUT = -14,  // Loop output error
-} QFocErrCode;
-
-/**
- * @brief: Enum defining the output target for FOC calculations
- * Used to determine the next processing stage in the FOC control chain
- */
-typedef enum {
-    QFOC_OUT_TO_NONE = 0, // No output
-    QFOC_OUT_TO_OLOOP,    // Output to open loop update stage
-    QFOC_OUT_TO_ILOOP,    // Output to i loop control stage
-    QFOC_OUT_TO_VLOOP,    // Output to v loop control stage
-} QFocOutputTo;
-
-/**
- * @brief: Structure holding FOC control loop parameters and references
- * Contains all the necessary reference values and intermediate results
- * for FOC control calculations across different control loops
+ * @brief Safety limits.
+ * @note  Immutable configuration table owned by the caller. Every field uses
+ *        <= 0 (or [0, 0] for the position range) to mean "no limit". These
+ *        limits are enforced by the built-in safety interlock, which is
+ *        installed when QFocOps::safety is NULL; a user supplied safety callback
+ *        replaces it and may either reuse QFoc::limits or apply its own rules.
  */
 typedef struct {
-    fp_t iqref;      // Reference current for q-axis in Amperes
-    fp_t idref;      // Reference current for d-axis in Amperes
-    fp_t vref;       // Reference velocity in degrees/second
-    fp_t pref;       // Reference position in degrees
-    fp_t vq;         // Calculated voltage for q-axis in Volts
-    fp_t vd;         // Calculated voltage for d-axis in Volts
-    QFocOutputTo to; // Specifies the next processing stage in control chain
-} QFocOutput;
+    fp_t idc_max;    ///< Maximum phase current, unit: A, <= 0 means no limit. (required)
+    fp_t vdc_max;    ///< Maximum DC bus voltage, unit: V, <= 0 means no limit. (required)
+    fp_t vel_max;    ///< Maximum velocity, <= 0 means no limit. (required)
+    fp_t pos_max[2]; ///< Position range [lower, upper], [0, 0] means no limit. (required)
+
+    size_t i2t_period; ///< Thermal accumulation window, unit: control periods. (required)
+    fp_t i2t_max;      ///< Maximum thermal integral I²t, <= 0 means no limit. (required)
+} QFocLimits;
 
 /**
- * @brief: Main structure representing the FOC object.
- * Contains all parameters, references, outputs, and controllers for FOC operation.
+ * @brief Outer-loop state: position/velocity feedback and references.
+ * @note  Passed by const pointer to the velocity and position callbacks. The
+ *        current-loop signals are not duplicated here; they are reachable
+ *        through @ref base, which is const so the outer-loop callbacks cannot
+ *        modify the inner-loop state either.
  */
-typedef struct qfoc QFoc;
+typedef struct {
+    fp_t pos; ///< Measured position (see @ref QFocMotor::GR for the reference frame).
+    fp_t vel; ///< Measured velocity.
 
-struct qfoc {
-    QFocStatus status; // Current status of the FOC system
-    QFocErrCode err;   // Error code of the FOC system
-    fp_t epos;         // Encoder position in mechanical degrees (motor side)
-    fp_t pos;          // Output position in degrees (epos / gear_ratio)
-    fp_t vel;          // Velocity in degrees/second
-    fp_t iq;           // Current for q-axis in Amperes
-    fp_t id;           // Current for d-axis in Amperes
-    fp_t ia;           // Phase A current in Amperes
-    fp_t ib;           // Phase B current in Amperes
-    fp_t ic;           // Phase C current in Amperes
-    fp_t edegree;      // Electrical degree (0-360 degrees)
-    fp_t vbus;         // Power supply voltage in Volts
+    fp_t pref; ///< Position reference, set by qfoc_pos_set().
+    fp_t vref; ///< Velocity reference, set by qfoc_vel_set() or the position loop.
 
-    fp_t pref;  // Reference position in degrees
-    fp_t vref;  // Reference velocity in degrees/second
-    fp_t iqref; // Reference current for q-axis in Amperes
-    fp_t idref; // Reference current for d-axis in Amperes
-    fp_t vq;    // Voltage for q-axis in Volts
-    fp_t vd;    // Voltage for d-axis in Volts
-
-    uint16_t pwm_max; // Maximum PWM output value
-    uint16_t pwma;    // PWM output for phase A
-    uint16_t pwmb;    // PWM output for phase B
-    uint16_t pwmc;    // PWM output for phase C
-    uint8_t sector;   // SVM space vector sector (1-6)
-
-    fp_t phase_cur_max; // Phase current limit in Amperes
-    fp_t vel_max;       // Velocity limit in degrees/second
-    fp_t pos_max;       // Maximum position limit in degrees
-    fp_t pos_min;       // Minimum position limit in degrees
-    fp_t vbus_max;      // Maximum dc supply voltage in Volts
-    fp_t cc_max;        // Continuous current limit for i2t calculation in Amperes
-    fp_t cc_accum;      // Continuous current integral in Amperes
-    fp_t cc;            // Continuous current in Amperes
-    fp_t power_max;     // Average power limit in Watts
-    fp_t power_accum;   // Average power integral over a period
-    fp_t power;         // Average power over a period
-    fp_t ibus;          // dc current in Amperes
-    uint32_t samp_time; // Sample time period in iloop times
-    uint32_t samp_cnt;  // Sample counter
-    QFocMotor *motor;   // Pointer to the motor object
-
-    QFocErrCode (*iloopc)(const QFoc *foc, QFocOutput *output); // Current loop controller
-    QFocErrCode (*vloopc)(const QFoc *foc, QFocOutput *output); // Velocity loop controller
-    QFocErrCode (*ploopc)(const QFoc *foc, QFocOutput *output); // Position loop controller
-};
-
-#ifndef QFOC_NOLIMIT
-#define QFOC_NOLIMIT (0)
-#else
-#error "QFOC_NOLIMIT is already defined, please check your code"
-#endif
-
-typedef QFocErrCode (*QFocController)(const QFoc *foc, QFocOutput *output);
+    const QFocBaseStates *base; ///< Read-only current-loop state from qfoc_base_update().
+} QFocStates;
 
 /**
- * @brief: Initializes the FOC object with motor parameters and limits.
- * @param foc: Pointer to the FOC object.
- * @param motor: Pointer to the motor object.
- * @param samptime: Sample time period in iloop times for cc, power calc.
- * @param pwm_max: Maximum PWM output value.
- * @param vbus_max: Maximum ibus supply voltage in Volts.
- * @param cc_max: Continuous current limit in Amperes.
- * @param power_max: Average power limit in Watts.
- * @param cur_max: Current limit for q-axis in Amperes.
- * @param vel_max: Velocity limit in degrees/second.
- * @param pos_max: Maximum position limit in degrees.
- * @param pos_min: Minimum position limit in degrees.
- * @return: Status of initialization.
+ * @brief Velocity loop controller.
+ * @note  Required to use qfoc_vloop_update(). Maps the velocity error onto the
+ *        q-axis current reference.
+ *
+ * @param ctx     User context passed to qfoc_init().
+ * @param states  Read-only outer-loop state (pos, vel, pref, vref).
+ * @param iq      [out] q-axis current reference.
+ * @return 0 on success, non-zero on fault.
  */
-int qfoc_init(QFoc *foc,
-              QFocMotor *motor,
-              uint32_t samptime,
-              uint16_t pwm_max,
-              fp_t vbus_max,
-              fp_t cc_max,
-              fp_t power_max,
-              fp_t phase_cur_max,
-              fp_t vel_max,
-              fp_t pos_max,
-              fp_t pos_min);
+typedef int (*QFocVelCtrl)(void *ctx, const QFocStates *states, fp_t *iq);
 
 /**
- * @brief: Sets the controllers for the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param iloop: Function pointer for the current loop controller.
- * @param vloop: Function pointer for the velocity loop controller.
- * @param ploop: Function pointer for the position loop controller.
- * @return: 0 on success, -1 on error.
+ * @brief Position loop controller.
+ * @note  Required to use qfoc_ploop_update(). Maps the position error onto the
+ *        velocity reference of the loop inside it.
+ *
+ * @param ctx     User context passed to qfoc_init().
+ * @param states  Read-only outer-loop state (pos, vel, pref, vref).
+ * @param vref    [out] Velocity reference fed to the velocity loop.
+ * @return 0 on success, non-zero on fault.
  */
-int qfoc_controller_set(QFoc *foc, QFocController iloop, QFocController vloop, QFocController ploop);
+typedef int (*QFocPosCtrl)(void *ctx, const QFocStates *states, fp_t *vref);
 
 /**
- * @brief: Enables or disables the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param ena: Enable state (qfoc_ena or QFOC_DISABLE).
- * @return: 0 on success, -1 on failed.
+ * @brief User supplied callbacks.
+ * @note  Immutable table owned by the caller. The current-loop callbacks reuse
+ *        the typedefs of qfoc_base, so their signatures stay in sync with the
+ *        inner loop. All callbacks that declare a @c ctx parameter receive the
+ *        context passed to qfoc_init() unchanged; a callback observing the
+ *        current loop gets a read-only QFocBaseStates and one observing an outer
+ *        loop gets a read-only QFocStates.
+ * @note  A non-zero return of @ref safety forces this cycle's voltage commands
+ *        to zero and latches QFOC_ERROR_SAFETY, so output stays blocked until
+ *        qfoc_error_clear() is called. A more specific code already assigned to
+ *        QFoc::error through the user context is kept. When @ref safety is NULL
+ *        the built-in interlock derived from QFocLimits is used instead.
  */
-int qfoc_ena(QFoc *foc, QFocEnable ena);
+typedef struct {
+    QFocPwmSet pwm_set;    ///< Writes the normalized duty cycles. Required.
+    QFocBaseSafe safety;   ///< Current-loop interlock. Optional, may be NULL.
+    QFocBaseCtrl cur_ctrl; ///< Current (torque) loop. Required for qfoc_iloop_update().
+    QFocVelCtrl vel_ctrl;  ///< Velocity loop. Required for qfoc_vloop_update().
+    QFocPosCtrl pos_ctrl;  ///< Position loop. Required for qfoc_ploop_update().
+} QFocOps;
 
 /**
- * @brief: Updates the FOC system with the latest vbus voltage value.
- * @param foc: Pointer to the FOC object.
- * @param vbus: Latest vbus voltage value.
- * @return: 0 on success, -1 on failed.
+ * @brief Framework error codes.
+ * @note  Stored in QFoc::error. QFOC_ERROR_NONE is 0 (success); all other
+ *        values are negative so they can be returned directly by the update
+ *        functions.
  */
-int qfoc_vbus_update(QFoc *foc, fp_t vbus);
+typedef enum {
+    QFOC_ERROR_NONE = 0,          ///< No error.
+    QFOC_ERROR_OVER_IDC = -1,     ///< Over current (DC bus / phase).
+    QFOC_ERROR_OVER_VDC = -2,     ///< Over voltage (DC bus).
+    QFOC_ERROR_OVER_THERMAL = -3, ///< Over thermal I²t.
+    QFOC_ERROR_OVER_VEL = -4,     ///< Velocity limit exceeded.
+    QFOC_ERROR_OVER_POS = -5,     ///< Position limit exceeded.
+    QFOC_ERROR_PHASE = -6,        ///< Phase / commutation fault.
+    QFOC_ERROR_PARAM = -7,        ///< Invalid parameter or NULL configuration.
+    QFOC_ERROR_SAFETY = -8,       ///< User safety callback reported a fault.
+} QFocError;
 
 /**
- * @brief: Updates the FOC system with the latest phase currents.
- * @param foc: Pointer to the FOC object.
- * @param ia: Phase A current.
- * @param ib: Phase B current.
- * @param ic: Phase C current.
- * @return: 0 on success, -1 on failed.
+ * @brief Top-level FOC controller.
+ * @note  Aggregates the embedded current-loop machinery (@ref base), the
+ *        outer-loop state (@ref states) and const pointers to the caller owned
+ *        motor, limit and callback tables.
+ * @note  The user context is stored once, in QFocBase::ctx, and is delivered
+ *        unchanged to every callback of every layer. Read it back through
+ *        `foc.base.ctx`.
  */
-int qfoc_iabc_update(QFoc *foc, fp_t ia, fp_t ib, fp_t ic);
+typedef struct {
+    QFocBase base;            ///< Embedded current-loop machinery (qfoc_base).
+    QFocStates states;        ///< Outer-loop position/velocity state.
+    const QFocLimits *limits; ///< Safety limits (caller owned).
+    const QFocMotor *motor;   ///< Motor parameters (caller owned).
+    const QFocOps *ops;       ///< User callbacks (caller owned).
+    QFocError error;          ///< Latched error, QFOC_ERROR_NONE when healthy.
+
+    fp_t i2t_i2;    ///< Thermal accumulator: sum of I² over the current window.
+    size_t i2t_cnt; ///< Thermal accumulator: samples in the current window.
+} QFoc;
 
 /**
- * @brief: Updates the FOC system with the latest velocity value.
- * @param foc: Pointer to the FOC object.
- * @param vel: Latest velocity value.
- * @return: 0 on success, -1 on failed.
+ * @brief Initialize a qfoc instance.
+ *
+ * Zeroes the state (including the latched error and the thermal accumulator),
+ * binds the configuration tables and the user context, and initializes the
+ * embedded QFocBase so that the current-loop callbacks (cur_ctrl and safety)
+ * from @p ops are driven through it. The built-in safety interlock is installed
+ * when ops->safety is NULL.
+ *
+ * @param foc     Pointer to the QFoc instance.
+ * @param ctx     User context, stored in the embedded QFocBase and forwarded to
+ *                every callback of every layer; may be NULL.
+ * @param motor   Motor parameters; must stay valid for the lifetime of @p foc.
+ * @param ops     User callbacks; must stay valid for the lifetime of @p foc.
+ * @param limits  Safety limits; must stay valid for the lifetime of @p foc.
+ * @return 0 on success, -1 if foc, motor, ops, ops->pwm_set or ops->cur_ctrl is
+ *         NULL, or if the embedded qfoc_base fails to initialize.
  */
-int qfoc_vel_update(QFoc *foc, fp_t vel);
+int qfoc_init(QFoc *foc, void *ctx, const QFocMotor *motor, const QFocOps *ops, const QFocLimits *limits);
 
 /**
- * @brief: Updates the FOC system with the latest encoder position.
- * @param foc: Pointer to the FOC object.
- * @param epos: Latest encoder position.
- * @return: 0 on success, -1 on failed.
+ * @brief Update the outer-loop feedback (position and velocity).
+ *
+ * Typically called at the start of the slow control task, before the position
+ * and velocity loops, with the latest encoder/observer estimates.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @param pos  Measured position.
+ * @param vel  Measured velocity.
+ * @return 0 on success, -1 if foc is NULL.
  */
-int qfoc_epos_update(QFoc *foc, fp_t epos);
+int qfoc_kinematics_update(QFoc *foc, fp_t pos, fp_t vel);
 
 /**
- * @brief: Sets the target voltages for the q-axis and d-axis in the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param vq: Target voltage for the q-axis.
- * @param vd: Target voltage for the d-axis.
- * @return: 0 on success, -1 on failed.
+ * @brief Set the d/q current references.
+ *
+ * Used for direct torque control, or by an external velocity/position loop that
+ * replaces the built-in cascade.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @param iq   q-axis current reference.
+ * @param id   d-axis current reference.
+ * @return 0 on success, -1 if foc is NULL.
  */
-int qfoc_vqd_set(QFoc *foc, fp_t vq, fp_t vd);
+int qfoc_iqd_set(QFoc *foc, fp_t iq, fp_t id);
 
 /**
- * @brief: Sets the reference currents for the q-axis and d-axis in the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param iqref: Reference current for the q-axis.
- * @param idref: Reference current for the d-axis.
- * @return: 0 on success, -1 on failed.
+ * @brief Set the velocity reference.
+ *
+ * Used when the velocity loop drives the current loop directly (position loop
+ * disabled).
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @param vel  Velocity reference.
+ * @return 0 on success, -1 if foc is NULL.
  */
-int qfoc_iref_set(QFoc *foc, fp_t iqref, fp_t idref);
+int qfoc_vel_set(QFoc *foc, fp_t vel);
 
 /**
- * @brief: Sets the reference velocity for the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param vref: Reference velocity.
- * @return: 0 on success, -1 on failed.
+ * @brief Set the position reference.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @param pos  Position reference.
+ * @return 0 on success, -1 if foc is NULL.
  */
-int qfoc_vref_set(QFoc *foc, fp_t vref);
+int qfoc_pos_set(QFoc *foc, fp_t pos);
 
 /**
- * @brief: Sets the reference position for the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param pref: Reference position.
- * @return: 0 on success, -1 on failed.
+ * @brief Run one current-loop iteration.
+ *
+ * Forwards the measurements to the embedded QFocBase, which transforms the
+ * currents, runs the cur_ctrl callback, reconstructs the DC-bus current, runs
+ * the safety callback and modulates the PWM output. Equivalent to
+ * qfoc_base_update() on QFoc::base. Intended to be called from the current-loop
+ * / PWM ISR at the fastest rate.
+ *
+ * @param foc   Pointer to the QFoc instance.
+ * @param vdc   DC bus voltage, must be > 0.
+ * @param edeg  Electrical angle in degrees.
+ * @param ia    Measured phase A current.
+ * @param ib    Measured phase B current.
+ * @param ic    Measured phase C current.
+ * @return 0 on success, -1 if foc is NULL or the current loop fails.
  */
-int qfoc_pref_set(QFoc *foc, fp_t pref);
+int qfoc_iloop_update(QFoc *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t ic);
 
 /**
- * @brief: Calculates the SVM sector and PWM outputs for a given electrical degree and voltages.
- * @param vbus: Bus voltage.
- * @param vq: Voltage for the q-axis.
- * @param vd: Voltage for the d-axis.
- * @param edegree: Electrical degree.
- * @param pwm_max: Maximum PWM output value.
- * @param pwma: Pointer to store PWM output for phase A.
- * @param pwmb: Pointer to store PWM output for phase B.
- * @param pwmc: Pointer to store PWM output for phase C.
- * @return: 0 on success, -1 on failed.
+ * @brief Run one velocity-loop iteration.
+ *
+ * Calls the vel_ctrl callback to turn the velocity error into a q-axis current
+ * reference and passes it to the current loop. Call at a rate between the
+ * position and current loops.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @return 0 on success, -1 if foc, ops or ops->vel_ctrl is NULL.
  */
-int qfoc_compel_exec(fp_t vbus,
-                     fp_t vq,
-                     fp_t vd,
-                     fp_t edegree,
-                     uint16_t pwm_max,
-                     uint16_t *pwma,
-                     uint16_t *pwmb,
-                     uint16_t *pwmc);
+int qfoc_vloop_update(QFoc *foc);
 
 /**
- * @brief: Refreshes the FOC system in open-loop mode.
- * @param foc: Pointer to the FOC object.
- * @param pwma: Pointer to store PWM output for phase A.
- * @param pwmb: Pointer to store PWM output for phase B.
- * @param pwmc: Pointer to store PWM output for phase C.
- * @return: 0 on success, -1 on failed.
+ * @brief Run one position-loop iteration.
+ *
+ * Calls the pos_ctrl callback to turn the position error into a velocity
+ * reference. Call at the slowest control rate.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @return 0 on success, -1 if foc, ops or ops->pos_ctrl is NULL.
  */
-int qfoc_oloop_exec(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc);
+int qfoc_ploop_update(QFoc *foc);
 
 /**
- * @brief: Refreshes the FOC system in current loop mode.
- * @param foc: Pointer to the FOC object.
- * @param pwma: Pointer to store PWM output for phase A.
- * @param pwmb: Pointer to store PWM output for phase B.
- * @param pwmc: Pointer to store PWM output for phase C.
- * @return: 0 on success, -1 on failed.
+ * @brief Align the rotor to the d-axis.
+ *
+ * Applies a pure d-axis voltage through the embedded QFocBase so the rotor is
+ * pulled onto the d-axis. Typically called once at standstill before closed-loop
+ * operation. The alignment voltage is applied at the given electrical angle, so
+ * calling it at a known angle (conventionally 0) makes the resulting offset
+ * well defined.
+ *
+ * @note The resulting electrical angle offset is NOT stored by qfoc: after the
+ *       rotor has settled, the caller is responsible for re-baselining, for
+ *       example by zeroing the encoder or resetting its electrical angle
+ *       reference.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @param vdc  DC bus voltage, must be > 0.
+ * @param edeg Electrical angle in degrees.
+ * @param vd   d-axis voltage used for alignment.
+ * @return 0 on success, -1 if foc is NULL or the DC bus voltage is not positive.
  */
-int qfoc_iloop_exec(QFoc *foc, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc);
+int qfoc_align(QFoc *foc, fp_t vdc, fp_t edeg, fp_t vd);
 
 /**
- * @brief: Executes the velocity loop control logic.
- * @param foc: Pointer to the FOC object.
- * @return: 0 on success, -1 on error.
+ * @brief Clear the latched error and re-enable the output stage.
+ *
+ * Resets QFoc::error to QFOC_ERROR_NONE and restarts the I²t thermal window so a
+ * cleared thermal fault does not re-trip immediately.
+ *
+ * @param foc  Pointer to the QFoc instance.
+ * @return 0 on success, -1 if foc is NULL.
  */
-int qfoc_vloop_exec(QFoc *foc);
-
-/**
- * @brief: Executes the position loop control logic.
- * @param foc: Pointer to the FOC object.
- * @return: 0 on success, -1 on error.
- */
-int qfoc_ploop_exec(QFoc *foc);
-
-/**
- * @brief: Aligns the axis of the FOC system.
- * @param foc: Pointer to the FOC object.
- * @param vdmax: Maximum d-axis voltage.
- * @param pref: Reference position.
- * @param pwma: Pointer to store PWM output for phase A.
- * @param pwmb: Pointer to store PWM output for phase B.
- * @param pwmc: Pointer to store PWM output for phase C.
- * @return: 0 on success, -1 on error.
- */
-int qfoc_axis_align(QFoc *foc, fp_t vdmax, fp_t pref, uint16_t *pwma, uint16_t *pwmb, uint16_t *pwmc);
+int qfoc_error_clear(QFoc *foc);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif /* _QFOC_H_ */

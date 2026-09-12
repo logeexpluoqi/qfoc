@@ -5,18 +5,18 @@
  * @Last Modified time: 2022-11-29 09:53:35
  */
 
-#include "hpf_1st.h"
+#include "hpf.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-int hpf_1st_init(Hpf1stObj *filter, qfp_t fc, qfp_t fs)
+int hpf_iir1_init(HpfIIR1 *filter, fp_t fc, fp_t fs)
 {
-    if(!filter || fs <= 0) {
+    if(!filter || fc <= 0 || fs <= 0) {
         return -1;
     }
-    qfp_t ts = 1 / fs;
+    fp_t ts = 1 / fs;
     filter->alpha = 1 / (1 + 2 * M_PI * fc * ts);
     filter->ts = ts;
     filter->fc = fc;
@@ -25,18 +25,18 @@ int hpf_1st_init(Hpf1stObj *filter, qfp_t fc, qfp_t fs)
     return 0;
 }
 
-qfp_t hpf_1st_calcu(Hpf1stObj *filter, qfp_t u_k)
+fp_t hpf_iir1_calcu(HpfIIR1 *filter, fp_t u_k)
 {
     if(!filter) {
         return 0;
     }
-    qfp_t y_k = filter->alpha * (u_k - filter->u_k1 + filter->y_k1);
+    fp_t y_k = filter->alpha * (u_k - filter->u_k1 + filter->y_k1);
     filter->y_k1 = y_k;
     filter->u_k1 = u_k;
     return y_k;
 }
 
-int hpf_1st_fc_set(Hpf1stObj *filter, qfp_t fc)
+int hpf_iir1_fc_set(HpfIIR1 *filter, fp_t fc)
 {
     if(!filter || fc <= 0) {
         return -1;
@@ -46,7 +46,7 @@ int hpf_1st_fc_set(Hpf1stObj *filter, qfp_t fc)
     return 0;
 }
 
-int hpf_1st_reset(Hpf1stObj *filter)
+int hpf_iir1_reset(HpfIIR1 *filter)
 {
     if(!filter) {
         return -1;

@@ -38,12 +38,18 @@ int pid_gain_set(TinyPid *pid, fp_t kp, fp_t ki, fp_t kd)
 
 fp_t pid_calc(TinyPid *pid, fp_t err)
 {
+    if(!pid) {
+        return 0;
+    }
+
     fp_t delta_k = pid->kp * (err - pid->e_k1) + pid->ki * err + pid->kd * (err - 2.0f * pid->e_k1 + pid->e_k2);
     fp_t y = pid->y_k1 + delta_k;
     pid->e_k2 = pid->e_k1;
     pid->e_k1 = err;
 
-    y = y > pid->olim ? pid->olim : y < -pid->olim ? -pid->olim : y;
+    if(pid->olim > 0) {
+        y = y > pid->olim ? pid->olim : y < -pid->olim ? -pid->olim : y;
+    }
 
     pid->y_k1 = y;
 

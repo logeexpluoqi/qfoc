@@ -10,6 +10,10 @@
 #include <math.h>
 #include "notch.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /**
  * See notch_biquad_init() in notch.h for full documentation.
  */

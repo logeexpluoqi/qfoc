@@ -9,20 +9,21 @@
 
 #include "lpf.h"
 
-int lpf_maf_init(LpfMaf *maf, float *wind, size_t wsz)
+int lpf_maf_init(LpfMaf *maf, fp_t *wind, size_t wsz)
 {
-    if((wind == NULL) || (wsz == 0)) {
+    if((maf == NULL) || (wind == NULL) || (wsz == 0)) {
         return -1;
     }
     maf->wind = wind;
     maf->wsz = wsz;
     maf->sum = 0.0f;
+    maf->index = 0;
     return 0;
 }
 
-float lpf_maf_calc(LpfMaf *maf, float x)
+fp_t lpf_maf_calc(LpfMaf *maf, fp_t x)
 {
-    if(maf == NULL) {
+    if((maf == NULL) || (maf->wind == NULL) || (maf->wsz == 0)) {
         return 0.0f;
     }
     maf->sum -= maf->wind[maf->index];
@@ -32,9 +33,9 @@ float lpf_maf_calc(LpfMaf *maf, float x)
     return maf->sum / maf->wsz;
 }
 
-void lpf_maf_reset(LpfMaf *maf, float org)
+void lpf_maf_reset(LpfMaf *maf, fp_t org)
 {
-    if(maf == NULL) {
+    if((maf == NULL) || (maf->wind == NULL) || (maf->wsz == 0)) {
         return;
     }
     maf->sum = 0.0f;
@@ -44,11 +45,11 @@ void lpf_maf_reset(LpfMaf *maf, float org)
     }
 }
 
-static const float PI = 3.1415926358979323846f;
+static const fp_t PI = 3.1415926358979323846f;
 
-int lpf_iir1_init(LpfIIR1 *iir1, float fs, float fc)
+int lpf_iir1_init(LpfIIR1 *iir1, fp_t fs, fp_t fc)
 {
-    if(iir1 == NULL) {
+    if((iir1 == NULL) || (fs <= 0.0f) || (fc <= 0.0f) || (fc >= fs)) {
         return -1;
     }
     iir1->fs = fs;
@@ -62,7 +63,7 @@ int lpf_iir1_init(LpfIIR1 *iir1, float fs, float fc)
     return 0;
 }
 
-int lpf_iir1_fc_set(LpfIIR1 *iir1, float fc)
+int lpf_iir1_fc_set(LpfIIR1 *iir1, fp_t fc)
 {
     if(!iir1) {
         return -1;
@@ -91,7 +92,7 @@ void lpf_iir1_reset(LpfIIR1 *iir1)
     iir1->y = 0.0f;
 }
 
-float lpf_iir1_calc(LpfIIR1 *iir1, float x)
+fp_t lpf_iir1_calc(LpfIIR1 *iir1, fp_t x)
 {
     if(iir1 == NULL) {
         return 0.0f;

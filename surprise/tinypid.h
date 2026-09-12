@@ -113,8 +113,8 @@ int pid_init(TinyPid *pid, fp_t kp, fp_t ki, fp_t kd, fp_t olim);
 /**
  * @brief Update PID controller gains.
  *
- * Sets new proportional, integral, and derivative gains without affecting
- * the controller's internal state variables.
+ * Sets new proportional, integral, and derivative gains and resets the
+ * controller's internal state variables.
  *
  * @param[in,out] pid Pointer to the TinyPid instance.
  * @param[in] kp New proportional gain value.

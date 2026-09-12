@@ -101,6 +101,7 @@ static inline fp_t _gen_tri(QWaveGen *gen)
 static inline fp_t gen_saw_(QWaveGen *gen)
 {
     gen->output = gen->t * gen->frq;
+    gen->output += gen->bias;
     return gen->output;
 }
 
