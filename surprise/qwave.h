@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2025-12-23 16:08:59
- * Last Modified: 2026-09-03 21:26:32
+ * Last Modified: 2026-12-06 17:06:47
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -18,10 +18,6 @@ typedef float fp_t;
 
 #ifndef NAN
 #define NAN (0.0f / 0.0f)
-#endif
-
-#ifndef INFINITY
-#define INFINITY (1.0f / 0.0f)
 #endif
 
 typedef enum {
@@ -46,11 +42,11 @@ typedef struct {
     fp_t output;         /**< Current output value of the waveform. */
     uint32_t seed;       /**< Seed value for the pseudo-random number generator. */
     uint32_t prng_state; /**< State of the pseudo-random number generator. */
-} QWaveGen;
+} QWaveCore;
 
 /**
- * @brief Initialize a QWaveGen structure with the given parameters, and set the initial output value.
- * @param gen: pointer to the QWaveGen structure to be initialized.
+ * @brief Initialize a QWaveCore structure with the given parameters, and set the initial output value.
+ * @param core: pointer to the QWaveCore structure to be initialized.
  * @param type: type of the waveform (QWaveType).
  * @param fs: sampling frequency in Hz.
  * @param frq: wave frequency in Hz.
@@ -58,62 +54,62 @@ typedef struct {
  * @param seed: seed value for the pseudo-random number generator.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_init(QWaveGen *gen, QWaveType type, fp_t fs, fp_t frq, fp_t bias, uint32_t seed);
+int qwave_init(QWaveCore *core, QWaveType type, fp_t fs, fp_t frq, fp_t bias, uint32_t seed);
 
 /**
  * @brief Generate the next output value of the waveform based on the current state.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @return The next output value of the waveform.
  * @note This function updates the internal state of the waveform generator and returns the next output value,
  *       sampling frequency is depending on parameter fs.
  */
-fp_t qwave_output(QWaveGen *gen);
+fp_t qwave_output(QWaveCore *core);
 
 /**
  * @brief Set the bias or offset of the waveform.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @param bias: new bias or offset value.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_bias_set(QWaveGen *gen, fp_t bias);
+int qwave_bias_set(QWaveCore *core, fp_t bias);
 
 /**
  * @brief Set the sampling frequency of the waveform.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @param fs: new sampling frequency in Hz.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_fs_set(QWaveGen *gen, fp_t fs);
+int qwave_fs_set(QWaveCore *core, fp_t fs);
 
 /**
  * @brief Set the wave frequency of the waveform.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @param frq: new wave frequency in Hz.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_frq_set(QWaveGen *gen, fp_t frq);
+int qwave_frq_set(QWaveCore *core, fp_t frq);
 
 /**
  * @brief Set the amplitude of the waveform.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @param amp: new amplitude value.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_amp_set(QWaveGen *gen, fp_t amp);
+int qwave_amp_set(QWaveCore *core, fp_t amp);
 
 /**
  * @brief Set the type of the waveform.
- * @param gen: pointer to the QWaveGen structure.
+ * @param core: pointer to the QWaveCore structure.
  * @param type: new type of the waveform (QWaveType).
  * @return 0 on success, non-zero on failure.
  */
-int qwave_signal_set(QWaveGen *gen, QWaveType type);
+int qwave_signal_set(QWaveCore *core, QWaveType type);
 
 /**
- * @brief Reset the QWaveGen structure, resetting it to its initial state.
- * @param gen: pointer to the QWaveGen structure.
+ * @brief Reset the QWaveCore structure, resetting it to its initial state.
+ * @param core: pointer to the QWaveCore structure.
  * @return 0 on success, non-zero on failure.
  */
-int qwave_reset(QWaveGen *gen);
+int qwave_reset(QWaveCore *core);
 
 #endif

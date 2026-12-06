@@ -5,8 +5,8 @@
  * @Last Modified time: 2022-11-29 09:53:46
  */
 
-#ifndef _HPF_H
-#define _HPF_H
+#ifndef _HPF_H_
+#define _HPF_H_
 
 #ifdef __cplusplus
  extern "C" {

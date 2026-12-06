@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-06 00:08:49
- * Last Modified: 2026-09-13 00:12:25
+ * Last Modified: 2026-12-06 17:01:36
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -52,13 +52,28 @@ static inline fp_t fmodf_(fp_t x, fp_t y)
 static inline fp_t deg_norm_(fp_t deg)
 {
     deg = fmodf_(deg, 360.0f);
-    return (deg < 0) ? deg + 360.0f : deg;
+    if(deg < 0.0f) {
+        deg += 360.0f;
+        /* A tiny negative input rounds up to exactly 360.0f when the period is
+           added back; fold it to 0 so the result stays in [0, 360). */
+        if(deg >= 360.0f) {
+            deg = 0.0f;
+        }
+    }
+    return deg;
 }
 
 static inline fp_t rad_norm_(fp_t rad)
 {
-    rad = fmodf_(rad, 2.0f * 3.14159265358979323846f);
-    return (rad < 0) ? rad + 2.0f * 3.14159265358979323846f : rad;
+    const fp_t two_pi_ = 2.0f * 3.14159265358979323846f;
+    rad = fmodf_(rad, two_pi_);
+    if(rad < 0.0f) {
+        rad += two_pi_;
+        if(rad >= two_pi_) {
+            rad = 0.0f;
+        }
+    }
+    return rad;
 }
 
 static const fp_t QFOC_ONE_BY_SQRT3_ = 0.577350269189626f; /* 1 / sqrt(3) */
@@ -90,11 +105,9 @@ static const fp_t sin_table_[91] = {
 };
 // clang-format on
 
-static fp_t sin_(fp_t deg)
+/* deg must be in [0, 360). */
+static fp_t sin_norm_(fp_t deg)
 {
-    /* First map deg into [0, 360) so negative angles are handled too */
-    deg = deg_norm_(deg);
-
     fp_t sign = 1.0f;
     /* Fold into [0, 180] with sin(x) = -sin(x - 180) */
     if(deg > 180.0f) {
@@ -111,14 +124,33 @@ static fp_t sin_(fp_t deg)
     if(index >= 90) { /* deg == 90 exactly, table index would be 91 */
         return sign * sin_table_[90];
     }
-    fp_t fraction = deg - index;
+    fp_t fraction = deg - (fp_t)index;
     fp_t sin_val = sin_table_[index] * (1.0f - fraction) + sin_table_[index + 1] * fraction;
     return sign * sin_val;
+}
+
+static fp_t sin_(fp_t deg)
+{
+    return sin_norm_(deg_norm_(deg));
 }
 
 static inline fp_t cos_(fp_t deg)
 {
     return sin_(deg + 90);
+}
+
+void qfoc_sincos(fp_t edeg, fp_t *sin_edeg, fp_t *cos_edeg)
+{
+    if(!sin_edeg || !cos_edeg) {
+        return;
+    }
+    fp_t deg = deg_norm_(edeg);
+    fp_t deg_cos = deg + 90.0f;
+    if(deg_cos >= 360.0f) {
+        deg_cos -= 360.0f;
+    }
+    *sin_edeg = sin_norm_(deg);
+    *cos_edeg = sin_norm_(deg_cos);
 }
 
 static inline fp_t sqrt_(fp_t x)
@@ -175,7 +207,8 @@ static inline void inv_park_(fp_t q, fp_t d, fp_t edeg, fp_t *alpha, fp_t *beta)
     *beta = d * sin_(edeg) + q * cos_(edeg);
 }
 
-static inline int svm_minmax_(fp_t vdc, fp_t valpha, fp_t vbeta, fp_t *va, fp_t *vb, fp_t *vc)
+/* Requires vdc > 0; qfoc_svm() guarantees it before calling. */
+static inline int svm_minmax_(fp_t inv_vdc, fp_t valpha, fp_t vbeta, fp_t *va, fp_t *vb, fp_t *vc)
 {
     fp_t va_ = valpha;
     fp_t vb_ = -0.5f * valpha + QFOC_SQRT3_BY_2_ * vbeta;
@@ -185,16 +218,9 @@ static inline int svm_minmax_(fp_t vdc, fp_t valpha, fp_t vbeta, fp_t *va, fp_t 
     fp_t vmin = min_(va_, min_(vb_, vc_));
     fp_t v0 = -0.5f * (vmax + vmin);
 
-    if(vdc <= 0) {
-        *va = 0.0f;
-        *vb = 0.0f;
-        *vc = 0.0f;
-        return -1;
-    }
-
-    *va = (va_ + v0) / vdc + 0.5f;
-    *vb = (vb_ + v0) / vdc + 0.5f;
-    *vc = (vc_ + v0) / vdc + 0.5f;
+    *va = (va_ + v0) * inv_vdc + 0.5f;
+    *vb = (vb_ + v0) * inv_vdc + 0.5f;
+    *vc = (vc_ + v0) * inv_vdc + 0.5f;
 
     return 0;
 }
@@ -219,21 +245,63 @@ void qfoc_ipark(fp_t q, fp_t d, fp_t edeg, fp_t *alpha, fp_t *beta)
     inv_park_(q, d, edeg, alpha, beta);
 }
 
+static inline void vqd_limit_(fp_t vdc, fp_t *vq, fp_t *vd)
+{
+    /* Compare squared magnitudes so the normal (unsaturated) cycle skips the
+       square root entirely. */
+    fp_t vlim = vdc * QFOC_ONE_BY_SQRT3_;
+    fp_t v2 = *vq * *vq + *vd * *vd;
+    if(v2 > vlim * vlim) {
+        fp_t scale = vlim / sqrt_(v2);
+        *vq *= scale;
+        *vd *= scale;
+    }
+}
+
+int qfoc_svm_sincos(fp_t vdc,
+                    fp_t inv_vdc,
+                    fp_t vq,
+                    fp_t vd,
+                    fp_t sin_edeg,
+                    fp_t cos_edeg,
+                    fp_t *va_norm,
+                    fp_t *vb_norm,
+                    fp_t *vc_norm)
+{
+    if(!va_norm || !vb_norm || !vc_norm) {
+        return -1;
+    }
+    if(vdc <= 0) {
+        *va_norm = 0.0f;
+        *vb_norm = 0.0f;
+        *vc_norm = 0.0f;
+        return -1;
+    }
+
+    vqd_limit_(vdc, &vq, &vd);
+
+    fp_t alpha = -vq * sin_edeg + vd * cos_edeg;
+    fp_t beta = vq * cos_edeg + vd * sin_edeg;
+
+    return svm_minmax_(inv_vdc, alpha, beta, va_norm, vb_norm, vc_norm);
+}
+
 int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va_norm, fp_t *vb_norm, fp_t *vc_norm)
 {
     if(!va_norm || !vb_norm || !vc_norm) {
         return -1;
     }
-    fp_t vlim = vdc * QFOC_ONE_BY_SQRT3_;
-    fp_t vmax = sqrt_(vq * vq + vd * vd);
-    if(vmax > vlim) {
-        vq = vlim * vq / vmax;
-        vd = vlim * vd / vmax;
+    if(vdc <= 0) {
+        *va_norm = 0.0f;
+        *vb_norm = 0.0f;
+        *vc_norm = 0.0f;
+        return -1;
     }
-    fp_t alpha = -vq * sin_(edeg) + vd * cos_(edeg);
-    fp_t beta = vq * cos_(edeg) + vd * sin_(edeg);
 
-    return svm_minmax_(vdc, alpha, beta, va_norm, vb_norm, vc_norm);
+    fp_t sin_edeg, cos_edeg;
+    qfoc_sincos(edeg, &sin_edeg, &cos_edeg);
+
+    return qfoc_svm_sincos(vdc, 1.0f / vdc, vq, vd, sin_edeg, cos_edeg, va_norm, vb_norm, vc_norm);
 }
 
 fp_t qfoc_sin(fp_t deg)
@@ -281,7 +349,7 @@ fp_t qfoc_rad2deg(fp_t rad)
     return rad * 57.29577951308232088f;
 }
 
-int qfoc_core_init(QFocCore *core, void (*pwm_set)(fp_t, fp_t, fp_t))
+int qfoc_core_init(QFocCore *core, QFocPwmSetFn pwm_set)
 {
     if(!core || !pwm_set) {
         return -1;
@@ -302,10 +370,14 @@ int qfoc_core_update(QFocCore *core, fp_t vdc, fp_t edeg)
     core->vdc = vdc;
     core->edeg = edeg;
 
+    fp_t sin_edeg, cos_edeg;
+    qfoc_sincos(edeg, &sin_edeg, &cos_edeg);
+
     fp_t va_norm, vb_norm, vc_norm;
-    qfoc_svm(vdc, core->vq, core->vd, edeg, &va_norm, &vb_norm, &vc_norm);
+    int ret = qfoc_svm_sincos(vdc, vdc > 0.0f ? 1.0f / vdc : 0.0f, core->vq, core->vd, sin_edeg, cos_edeg, &va_norm,
+                              &vb_norm, &vc_norm);
     core->pwm_set(va_norm, vb_norm, vc_norm);
-    return 0;
+    return ret;
 }
 
 int qfoc_core_vqd_set(QFocCore *core, fp_t vq, fp_t vd)
@@ -320,14 +392,20 @@ int qfoc_core_vqd_set(QFocCore *core, fp_t vq, fp_t vd)
 
 int qfoc_core_axis_align(QFocCore *core, fp_t vdc, fp_t edeg, fp_t vd)
 {
-    if(!core) {
+    if(!core || !core->pwm_set) {
         return -1;
     }
     core->vdc = vdc;
     core->edeg = edeg;
+    core->vq = 0.0f;
+    core->vd = vd;
+
+    fp_t sin_edeg, cos_edeg;
+    qfoc_sincos(edeg, &sin_edeg, &cos_edeg);
 
     fp_t va_norm, vb_norm, vc_norm;
-    qfoc_svm(vdc, 0, vd, edeg, &va_norm, &vb_norm, &vc_norm);
+    int ret = qfoc_svm_sincos(vdc, vdc > 0.0f ? 1.0f / vdc : 0.0f, 0.0f, vd, sin_edeg, cos_edeg, &va_norm, &vb_norm,
+                              &vc_norm);
     core->pwm_set(va_norm, vb_norm, vc_norm);
-    return 0;
+    return ret;
 }

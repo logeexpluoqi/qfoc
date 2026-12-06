@@ -1,124 +1,213 @@
 # QFOC
 
-Field-Oriented Control (FOC) framework for embedded motor control.
+QFOC 是一个 C99 的 FOC 电机控制库。它把电流环里不随项目变化的那部分运算固定下来，采样、PWM、控制器和电机参数留给调用者。
 
-QFOC 是一个三层 FOC 框架，覆盖从数学原语到完整级联控制器的全部需求。框架不绑定硬件、不依赖 RTOS、不占用定时器，所有与时序相关的部分由调用者驱动，因此可运行于 PWM 中断或任意任务上下文中。
+**特点**
 
-## 概览
+- 零依赖：只 include `stdint.h`、`stddef.h`，不链接 libm，不依赖 RTOS 和 HAL。
+- 单精度：全程 `float`（`fp_t`），库内不出现 `double`。
+- 可裁剪：按控制环分三层，只用其中一层也能跑。
+- 硬件无关：三相电流、母线电压、电角度由调用者采样后传入，PWM 通过 `pwm_set()` 写出。
+- 不持有控制器：电流环、速度环、位置环的算法都靠回调注入，框架不存 PID，也不存电机参数。
+- 无动态分配：实例由调用者分配，`init` 拷贝配置后不再引用调用者的内存。
+- 保护内置：过压、过流、I²t、超速、超程，快慢分离，故障锁存。
+- ISR 友好：一个电流环周期只算一次 sin/cos 和一次 `1/vdc`，未饱和时不开方。
 
-框架封装 FOC 中固定的数学运算（坐标变换、SVM 调制、保护、级联调度），并把与硬件、应用相关的部分留作回调由用户实现。
+**设计思想**
 
-三层按需取用：
+- 边界画在固定运算上。变换系数、SVM、限幅、保护流程不随项目变化，收进库；采样、控制器、电机参数每个项目都不同，留在库外。换主控只改 `pwm_set()` 和采样，换电机只改回调和参数。
+- 按控制环分层。`qfoc_core` 是数学原语，`qfoc_base` 是一次电流环，`qfoc` 再加外环、限值和错误锁存，上层只依赖下层的公开接口。
+- 回调注入，实例带 `ctx`。库不碰外设，也不持有控制器状态，同一套代码靠 `ctx` 区分实例，可以同时跑多台电机。
+- 配置和状态都是单向的。`init` 把 `ops`、`limits` 拷进实例，配置表可以写成 `const` 或栈上临时量；回调拿到的是 `const` 状态指针，只能读，改不到框架。
+- 分层复用而不是复制。`qfoc` 内嵌 `qfoc_base`，用内部派发函数做错误门控和内置保护，不重复写一遍电流环。
+- 保护快慢分离。过压、过流每周期查；速度、位置、I²t 按分频查；故障锁存，输出不会反复通断。
 
-| 层 | 输入 | 输出 | 用户需要实现 |
-|---|---|---|---|
-| `qfoc_core` | $(v_q, v_d)$、电角度 | 三路 PWM 占空比 | 全部控制逻辑 |
-| `qfoc_base` | $(i_q^*, i_d^*)$、电角度 | 三路 PWM 占空比 | 电流控制器 |
-| `qfoc` | 位置 / 速度 / 电流给定 | 三路 PWM 占空比 | 各环控制器、参数表 |
+**边界**
 
-典型用法（最高层 `qfoc`）：
+| 库内 | 库外 |
+|---|---|
+| 坐标变换、SVM、线性区限幅 | 三相电流、母线电压、电角度采样 |
+| 电流环的执行顺序 | 调用频率、中断与任务划分 |
+| 母线电流估算 | PWM 通道映射、死区、栅极驱动占空比上限 |
+| 内置保护、错误锁存 | 电流环/速度环/位置环的 PID |
+| sin/cos、fmod、快速开方 | 电机参数、通信、状态机 |
 
-```c
-qfoc_init(&foc, ctx, &motor, &ops, &limits);
+**约定**
 
-/* 慢任务 */
-qfoc_kinematics_update(&foc, pos, vel);
-qfoc_vloop_update(&foc);                        /* 速度环 → 电流给定 */
-
-/* 快任务（PWM 中断） */
-qfoc_iloop_update(&foc, vdc, edeg, ia, ib, ic); /* 电流环 → PWM */
-```
-
-三条关键约束：
-
-1. `qfoc_iloop_update()` 必须在外环之后调用，它消费外环产生的电流给定；
-2. `vdc` 必须始终大于 0，SVM 内部以它作除数；
-3. 故障后 `foc->error` 会保持置位并封锁输出，恢复前需调用 `qfoc_error_clear()`。
+| 项 | 约定 |
+|---|---|
+| 角度 | 电角度，单位度。函数名带 `rad` 的按弧度处理 |
+| 浮点 | `fp_t`，当前是 `float` |
+| 占空比 | 归一化到 `[0, 1]`，由 `pwm_set()` 写进定时器 |
+| 电流、电压 | A、V。`idc` 正值为电动，负值为回馈 |
+| `pos`、`vel` | 单位由调用者定义，限值必须和反馈同单位 |
+| 角度来源 | 库不推进角度、不估速、不积分位置，`edeg = mech_deg × PP` 由调用者算 |
+| 故障 | `states.error` 锁存，须调用 `qfoc_error_clear()` 才恢复输出 |
 
 ---
 
 ## 目录
 
-- [1. 框架组成](#1-框架组成)
-- [2. 设计思想](#2-设计思想)
-- [3. 第一层：qfoc_core](#3-第一层qfoc_core)
-- [4. 第二层：qfoc_base](#4-第二层qfoc_base)
-- [5. 第三层：qfoc](#5-第三层qfoc)
-- [6. 数据流与调用时序](#6-数据流与调用时序)
-- [7. 安全与错误处理](#7-安全与错误处理)
-- [8. 用法与示例](#8-用法与示例)
-- [9. API 速查](#9-api-速查)
-- [10. 约定与注意事项](#10-约定与注意事项)
+- [1. 设计](#1-设计)
+- [2. 快速上手](#2-快速上手)
+- [3. 电流环](#3-电流环)
+- [4. 外环](#4-外环)
+- [5. 保护与故障](#5-保护与故障)
+- [6. 数学原理](#6-数学原理)
+- [7. API 参考](#7-api-参考)
+- [8. 默认行为与职责](#8-默认行为与职责)
+- [9. 常见问题](#9-常见问题)
 
 ---
 
-## 1. 框架组成
+## 1. 设计
 
-### 1.1 FOC 控制周期
+### 1.1 三层结构
 
-FOC 的核心是把三相电流变换到跟随转子旋转的 d/q 坐标系，在 d/q 上完成控制后再变换回三相输出。一个完整的电流控制周期包含以下步骤：
+![QFOC 三层结构](./qfoc_arch.svg)
 
-| 步骤 | 操作 | 依赖 |
+自上而下是调用方向：每一层只解决一个问题，也只依赖下一层的公开接口。
+
+| 层 | 设计目的 | 留给调用者 |
 |---|---|---|
-| 1. 采样 | 读取三相电流 $i_a, i_b, i_c$ | ADC |
-| 2. 变换 | Clarke + Park，得到 $i_q, i_d$ | 电角度 |
-| 3. 控制 | 由误差计算 $v_q, v_d$ | **用户算法** |
-| 4. 反变换 | 逆 Park + 逆 Clarke | 电角度 |
-| 5. 调制 | SVM，得到三相占空比 | 母线电压 |
-| 6. 输出 | 写入 PWM 比较寄存器 | 定时器 |
+| `qfoc_core` | 把电压指令变成占空比。Clarke/Park、SVM、限幅都是纯函数，不碰外设，可以在 PC 上单独测试 | 变换、调制、全部控制逻辑 |
+| `qfoc_base` | 把电流环的顺序固定下来：采样 → 变换 → 控制器 → 调制 → 输出，并给出母线电流估算 | `pwm_set()`、电流控制器 |
+| `qfoc` | 在电流环外面加外环、限值和错误锁存，让整机故障行为可控 | 各环控制器、限值配置 |
 
-步骤 1、6 依赖硬件，步骤 3 依赖应用，步骤 2、4、5 是确定的数学运算。QFOC 封装步骤 2、4、5，并将 1、3、6 以接口形式留给用户：
+所以可以只取其中一层：
 
-| 内容 | 归属 |
-|---|---|
-| 电流采样、编码器读取、PWM 寄存器操作 | 用户（硬件相关） |
-| 电流环、速度环、位置环算法 | 用户（应用相关） |
-| Clarke/Park 变换、SVM、限幅、保护、级联调度 | 框架 |
-
-### 1.2 三层结构
-
-框架按功能范围划分为三层，每层均可独立使用：
-
-```mermaid
-graph TD
-    C["qfoc_core<br/>数学原语 + SVM<br/>(vq, vd) → PWM<br/>无电机参数"]
-    B["qfoc_base<br/>最小电流环<br/>(iq*, id*) → PWM<br/>无电机参数"]
-    T["qfoc<br/>完整控制器<br/>位置/速度/电流 → PWM<br/>含电机参数、限值、错误处理"]
-    C --> B --> T
-```
-
-| 层 | 文件 | 输入 → 输出 | 电机参数 |
-|---|---|---|---|
-| `qfoc_core` | `qfoc_core.h/c` | $(v_q, v_d)$ → PWM | 否 |
-| `qfoc_base` | `qfoc_base.h/c` | $(i_q^*, i_d^*)$ → PWM | 否 |
-| `qfoc` | `qfoc.h/c` | 位置 / 速度 / 电流 → PWM | 是 |
-
-上层复用下层的实现，不重复其逻辑。使用时可以只采用某一层，也可以在使用上层的同时直接调用下层接口。
-
-### 1.3 层选择
-
-```mermaid
-graph TD
-    Q1{"需要速度环或位置环吗?"}
-    Q1 -->|是| L3["qfoc<br/>各环回调 + 电机参数表"]
-    Q1 -->|否| Q2{"需要框架处理<br/>坐标变换、idc 和保护吗?"}
-    Q2 -->|是| L2["qfoc_base<br/>仅需电流控制器"]
-    Q2 -->|否| L1["qfoc_core<br/>自行组织控制流程"]
-```
-
-| 场景 | 建议 | 需实现 |
+| 场景 | 用哪层 | 你要写 |
 |---|---|---|
-| 特殊拓扑、完全自定义 | `qfoc_core` | 变换、控制器、调制 |
-| 仅电流环（转矩控制） | `qfoc_base` | 电流控制器回调 |
-| 需要速度环或位置环 | `qfoc` | 各环回调 + 电机参数表 |
-| 使用现成外环，自行控制电流 | `qfoc` | 同上，配合 `qfoc_iqd_set()` |
+| 自己写控制流程，只要变换和调制 | `qfoc_core` | 变换、调制、全部控制 |
+| 转矩控制，不需要限值和锁存 | `qfoc_base` | `pwm_set()`、`cur_ctrl` |
+| 转矩控制，要限值和错误锁存 | `qfoc` | `pwm_set()`、`cur_ctrl`、`limits` |
+| 调速或定位 | `qfoc` | 各环回调、`limits` |
 
-### 1.4 三层对比
+### 1.2 关键设计
 
-同一段电流环中断，在三层中分别写作：
+| 设计 | 做法 | 代价和注意 |
+|---|---|---|
+| 回调注入 | 库不碰外设和控制器，全部通过 `QFocOps` 注入，每个实例一个 `ctx` | `ctx` 必须活得比实例久 |
+| 状态只读 | `QFocBaseStates`、`QFocStates` 以 `const` 指针传给回调 | 不要缓存指针跨周期使用；不要按值拷贝 `QFoc` |
+| 反馈滤波 | 可选 `lpf_iqd`，在 Clarke/Park 之后、控制器之前调用；返回非 0 时保留原始值 | 滤波值同时供控制器和保护使用，过流保护会晚几个采样；接口不带 `ctx`，多实例要自行区分状态 |
+| 配置拷贝 | `init` 拷贝 `ops` 和 `limits` | 运行中改限值要改 `foc.limits` 字段并关中断；换回调要重新 `init` |
+| 分层复用 | `qfoc` 内嵌 `qfoc_base`，用内部派发函数做错误门控和内置保护 | 派发函数靠状态地址反查 `QFoc`，`cur_loop.states` 必须留在实例内部 |
+| ISR 省运算 | 每周期一次 `qfoc_sincos()`、一次 `1/vdc`；限幅先比平方，饱和才开方；没有 libm、`atan2` 和扇区判断 | sin/cos 是 91 点表插值，误差约 4e-5，占空比分辨率下可忽略 |
+| 故障锁存 | `states.error` 置位后封锁输出，直到 `qfoc_error_clear()` | 框架不持有 PID，清故障后是否复位积分由调用者决定 |
+
+---
+
+## 2. 快速上手
+
+### 2.1 上电顺序
+
+1. 初始化 PWM、ADC、母线采样、编码器。
+2. 填 `QFocOps` 和 `QFocLimits`，调用 `qfoc_init()`。
+3. 启动 PWM 和编码器。
+4. 写入对齐电压：`qfoc_axis_align()` 只写一次 PWM，占空比会一直保持。保持 300–500 ms，然后重置编码器或电角度基准。
+5. 启动电流环触发源（TIM → ADC 注入）。
+6. 进主循环：外环、通信、故障处理。
+
+第 5 步必须放在对齐之后。对齐和电流环中断都会写 PWM，先开中断会和电流环抢输出。
+
+### 2.2 转矩模式最小示例
+
+只配电流环，速度环、位置环、自定义保护都留空。
 
 ```c
-/* qfoc_core：自行组织变换、控制与调制 */
+#include "qfoc/qfoc.h"
+#include "algo/tinypid.h"
+
+typedef struct {
+    QFoc foc;
+    TinyPid pid_q;
+    TinyPid pid_d;
+} Axis;
+
+static Axis g_axis;
+
+/* pwm1_duty_set3()、adc_vdc()、encoder_get_edeg()、os_delay()、
+   tim1_trigger_start() 都是板级接口，按实际工程替换 */
+
+static void owner_pwm_set(fp_t a, fp_t b, fp_t c)
+{
+    /* 归一化占空比；这里按 EG2124 的上限钳到 0.999 */
+    a = qfoc_clamp(a, 0.0f, 0.999f);
+    b = qfoc_clamp(b, 0.0f, 0.999f);
+    c = qfoc_clamp(c, 0.0f, 0.999f);
+
+    pwm1_duty_set3((uint16_t)(a * 1000.0f),
+                   (uint16_t)(b * 1000.0f),
+                   (uint16_t)(c * 1000.0f));
+}
+
+static int owner_cur_ctrl(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd)
+{
+    Axis *a = ctx;
+
+    /* iq/id 已由框架算好，回调里只做控制 */
+    *vq = pid_calc(&a->pid_q, s->iq_ref - s->iq);
+    *vd = pid_calc(&a->pid_d, s->id_ref - s->id);
+    return 0;
+}
+
+static const QFocOps ops = {
+    .pwm_set  = owner_pwm_set,
+    .cur_ctrl = owner_cur_ctrl,
+    /* vel_ctrl、pos_ctrl、safety 留 NULL */
+};
+
+static const QFocLimits limits = {
+    .iph_max = 10.0f,   /* 相电流峰值 10 A */
+    .vdc_max = 28.0f,
+    /* 其余字段为 0，对应检查关闭 */
+};
+
+void app_init(void)
+{
+    /* 28 V 母线，线性区上限 Vdc/sqrt(3) 约 16 V */
+    pid_init(&g_axis.pid_q, 1.0f, 0.05f, 0.0f, 16.0f);
+    pid_init(&g_axis.pid_d, 1.0f, 0.05f, 0.0f, 16.0f);
+    qfoc_init(&g_axis.foc, &g_axis, &ops, &limits);
+
+    pwm1_start();
+    encoder_start();
+
+    /* 对齐：d 轴 2 V，保持 500 ms，然后清编码器基准 */
+    qfoc_axis_align(&g_axis.foc, adc_vdc(), 0.0f, 2.0f);
+    os_delay(500);
+    encoder_reset();
+
+    /* 对齐完成后才能开电流环中断 */
+    tim1_trigger_start();
+}
+
+/* ADC 注入完成中断 */
+void adc_inject_cb_virtual(float ch1, float ch2, float ch3)
+{
+    float ia = (ch1 - 1.65f) * 10.0f;
+    float ib = (ch2 - 1.65f) * 10.0f;
+    float ic = (ch3 - 1.65f) * 10.0f;
+
+    qfoc_iloop_update(&g_axis.foc, adc_vdc(), encoder_get_edeg(), ia, ib, ic);
+}
+
+void app_set_torque(fp_t iq)
+{
+    qfoc_iqd_set(&g_axis.foc, iq, 0.0f);
+}
+```
+
+三点说明：
+
+- `ctx` 传的是 `&g_axis`，回调里从 `ctx` 取自己的 PID。不要把 PID 写成全局变量，否则多电机实例会互相干扰。
+- PID 输出限幅按母线电压设置。28 V 母线配 16 V 限幅，接近 `Vdc/√3`。用远大于实际可输出电压的固定限幅，积分会饱和，退饱和很慢。
+- 电流采样、零漂标定、第三相重构都在 ISR 里完成，库不参与。两相采样时，占空比最高的那一相受开关噪声影响最大，可以用 `ia + ib + ic = 0` 重构。
+
+### 2.3 同一段中断的三种写法
+
+```c
+/* qfoc_core：自己组织变换和调制 */
 void isr(void)
 {
     fp_t ialpha, ibeta, iq, id;
@@ -127,1074 +216,748 @@ void isr(void)
     qfoc_clarke(ia, ib, ic, &ialpha, &ibeta);
     qfoc_park(ialpha, ibeta, edeg, &iq, &id);
 
-    vq = my_pi_q(iq_ref - iq);
-    vd = my_pi_d(id_ref - id);
+    vq = owner_pi_q(iq_ref - iq);
+    vd = owner_pi_d(id_ref - id);
 
     qfoc_svm(vdc, vq, vd, edeg, &va, &vb, &vc);
-    pwm_set(va, vb, vc);
+    owner_pwm_set(va, vb, vc);
 }
 
-/* qfoc_base：仅实现控制器 */
+/* qfoc_base：只写控制器，其余由框架串起来 */
 void isr(void)
 {
     qfoc_base_update(&foc, vdc, edeg, ia, ib, ic);
 }
 
-/* qfoc：含外环、保护与错误处理 */
+/* qfoc：外环、保护、错误锁存都由框架处理 */
 void isr(void)
 {
     qfoc_iloop_update(&foc, vdc, edeg, ia, ib, ic);
 }
 ```
 
-各层提供的能力：
+### 2.4 上电前检查表
 
-| 能力 | `qfoc_core` | `qfoc_base` | `qfoc` |
-|---|---|---|---|
-| Clarke/Park 变换 | — | 框架 | 框架 |
-| 控制器调用 | — | 框架 | 框架 |
-| 母线电流 `idc` | — | 框架 | 框架 |
-| 安全保护 | — | 可选回调 | 内置，可覆盖 |
-| 速度环 / 位置环 | — | — | 可选 |
-| 错误锁存 | — | — | 框架 |
-| 电机参数管理 | — | — | 框架 |
-
-上层电流控制器与下层使用同一 typedef（`QFocBaseCtrl`），因此从 `qfoc_base` 迁移到 `qfoc` 时控制器代码无需修改。
+| 项 | 检查 |
+|---|---|
+| `vdc` | 必须大于 0。掉电时先停输出，SVM 不会自己锁存 |
+| `edeg` | 电角度 = 机械角 × 极对数；对齐后重置基准 |
+| 电流采样 | 极性、零漂、量程；第三相用 `ia + ib + ic = 0` 重构 |
+| PWM 上限 | 按栅极驱动设置。EG2124 不支持 100%，钳到 0.999 |
+| `states.error` | 上电应为 `QFOC_ERROR_NONE`；跳闸后先清故障再开输出 |
+| 调用顺序 | 外环先于电流环；中断和任务的抢占关系要满足这一点 |
+| PID 限幅 | 接近 `Vdc/√3`，不要用远大于它的固定值 |
 
 ---
 
-## 2. 设计思想
+## 3. 电流环
 
-### 2.1 机制与策略分离
+### 3.1 一次调用做什么
 
-框架按照控制系统的通用原则划分职责：
+`qfoc_base_update()` 的顺序固定：
 
-$$
-\text{机制（如何计算）} \;\neq\; \text{策略（计算结果）}
-$$
+| 步 | 动作 | 说明 |
+|---|---|---|
+| 1 | 写入 `ia/ib/ic`、`vdc` | 直接拷进 `states` |
+| 2 | 算一次 `qfoc_sincos()` | Park 和 SVM 共用 |
+| 3 | Clarke + Park | 得到 `iq/id`；配了 `lpf_iqd` 时先滤波 |
+| 4 | 调用 `cur_ctrl()` | 返回非 0：本周期 `vq = vd = 0` |
+| 5 | 算 `1/vdc`，调 `qfoc_svm_sincos()` | dq 圆限幅 → 逆 Park → 零序注入 → 占空比 |
+| 6 | 用 SVM 输出的占空比算 `idc` | 每周期一次 |
+| 7 | 调用 `safety()`（如果配了） | 返回非 0：本周期改零矢量 |
+| 8 | 调用 `pwm_set()` | 框架里唯一写硬件的地方 |
 
-| 类别 | 内容 | 归属 | 变化频率 |
-|---|---|---|---|
-| 机制 | Clarke/Park 变换、SVM、限幅、调制、保护框架 | 框架 | 固定 |
-| 策略 | 各环 PI 参数、前馈解耦、观测器 | 用户 | 随电机和应用变化 |
+顺序里有两处不能换：
 
-因此 `qfoc_base` 不包含任何电机参数——参数属于策略层。`qfoc` 引入 `QFocMotor`，是因为它承担了策略层配置的职责。
+- `idc` 必须在 `safety` 之前算，见 [3.3](#33-母线电流的时序)。
+- `safety` 必须在 `pwm_set` 之前，否则跳闸晚一个周期才生效。
 
-采用这一划分后，机制代码无需为适配不同电机而修改，策略代码也无需重复实现数学运算。
+`vdc <= 0` 不会跳过 `cur_ctrl`。控制器仍会被调用，随后 SVM 把占空比置 0。要提前停，调用者在 ISR 入口自己判断。
 
-### 2.2 回调注入
+`lpf_iqd` 在 Park 之后、`cur_ctrl` 之前调用。返回 0 用滤波值，非 0 保留原始值。滤波后的 `iq/id` 会写进状态，控制器和保护都读它，所以过流保护会晚几个采样，阈值要留裕量。
 
-框架将需要决策的部分以函数指针形式开放给用户：
+接口签名不带 `ctx`。滤波器需要保存状态时，只能放在静态变量里，或者放在按实例索引的外部数组里；多电机实例共用同一个回调时，静态变量会互相污染。
 
-| 层 | 回调 | 必需 | 作用 |
-|---|---|---|---|
-| `qfoc_core` | `pwm_set` | 是 | 将归一化占空比写入硬件 |
-| `qfoc_base` | `controller` | 是 | 电流环算法 |
-| `qfoc_base` | `safety` | 否（NULL = 不启用） | 故障检测 |
-| `qfoc` | `cur_ctrl` | 是 | 电流环算法 |
-| `qfoc` | `vel_ctrl` | 否（NULL = 不启用） | 速度环算法 |
-| `qfoc` | `pos_ctrl` | 否（NULL = 不启用） | 位置环算法 |
-| `qfoc` | `safety` | 否（NULL = 使用内置保护） | 故障检测 |
-
-可选回调为 NULL 时不产生任何语法或运行开销，未使用的控制环不会被执行。
-
-框架在回调之外还统一执行错误门控：`foc->error` 非零时不再输出。这一行为对用户透明，只需按普通回调编写即可。
-
-### 2.3 只读状态快照
-
-回调不直接访问框架内部状态，而是接收一个 `const` 快照：
+单实例的一阶低通可以这样写：
 
 ```c
-typedef int (*QFocBaseCtrl)(void *ctx, const QFocBaseStates *states, fp_t *vq, fp_t *vd);
-/*                             ↑ 用户数据       ↑ 框架数据，只读           ↑ 输出 */
-```
-
-各参数的归属与可写性：
-
-| 参数 | 归属 | 可写 | 内容 |
-|---|---|---|---|
-| `ctx` | 用户 | 是 | 用户状态（积分器、增益等） |
-| `states` | 框架 | 否 | 本周期的全部输入信号 |
-| `vq`, `vd` | 输出 | 是 | 控制器计算结果 |
-
-这一约定带来三点保证：
-
-1. **封装完整**：回调无法修改框架状态；
-2. **保护不可绕过**：控制器只能通过出参提供电压，安全检查与限幅在框架出口统一执行；
-3. **`const` 语义正确**：`states` 属框架，应为只读；`ctx` 属用户，必须可写，否则控制器无法更新积分状态。
-
-### 2.4 上下文指针 `ctx`
-
-C 语言中函数指针不携带状态，回调所需的跨周期数据（积分器、增益、限幅）没有存放位置。若使用全局变量，则同一套代码无法驱动多个电机实例。
-
-框架通过 `ctx` 参数解决：
-
-```c
-static int my_ctrl(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd)
+static int owner_lpf_iqd(fp_t iq, fp_t id, fp_t *iq_f, fp_t *id_f)
 {
-    AxisCtrl *c = ctx;
-    *vq = pid_calc(&c->pid_q, s->qref - s->iq);
+    static fp_t iq_lpf, id_lpf;   /* 单实例；多实例需按实例区分状态 */
+    const fp_t a = 0.2f;          /* 新值权重，a 越小截止频率越低 */
+
+    iq_lpf += a * (iq - iq_lpf);
+    id_lpf += a * (id - id_lpf);
+    *iq_f = iq_lpf;
+    *id_f = id_lpf;
     return 0;
 }
-
-AxisCtrl axis1, axis2;
-qfoc_base_init(&foc1, &axis1, ...);   /* 同一函数服务两个实例 */
-qfoc_base_init(&foc2, &axis2, ...);   /* 各自持有独立状态 */
 ```
 
-框架对 `ctx` 的约定：
+### 3.2 电流环状态 `QFocBaseStates`
 
-| 约定 | 说明 |
-|---|---|
-| 框架不解释 `ctx` | 仅保存与回传，不引入任何依赖 |
-| 允许为 NULL | 无状态需求可忽略 |
-| 不加 `const` | 回调可能需要写回自身状态 |
-| 生命周期由用户保证 | 通常指向静态对象或长生命周期结构体 |
+回调拿到的是 `const` 指针，指向框架本周期刚更新的电流环状态。内容每个周期都会变，不要缓存指针跨周期使用。
 
-`qfoc_init()` 传入的上下文即为全框架唯一的 `ctx`，`cur_ctrl`、`safety`、`vel_ctrl`、`pos_ctrl` 收到的都是同一个指针。（`qfoc_base` 单独使用时由 `qfoc_base_init()` 传入，含义相同。）
+| 字段 | 含义 | 何时可信 |
+|---|---|---|
+| `vdc` | 本周期母线电压 | 立即 |
+| `ia/ib/ic` | 三相实测电流 | 立即 |
+| `iq/id` | Clarke + Park 后的 d/q 电流；配了 `lpf_iqd` 时是滤波值 | 立即 |
+| `idc` | 由占空比和相电流重构的母线电流 | 控制器里读到的是上一周期 |
+| `iq_ref/id_ref` | d/q 电流给定 | 调用 `qfoc_base_iqd_set()` 或外环之后 |
 
-### 2.5 无调度
+`QFocStates::cur_states` 指向这份状态，所以外环回调里读 `states->cur_states->iq` 就能拿到电流环数据。
 
-框架不包含线程、定时器、延时或中断服务程序。所有 `*_update()` 均为纯计算函数，调用频率由用户决定。这样可以适配裸机主循环、PWM 中断和 RTOS 任务等任意环境，也便于在不依赖硬件的情况下进行测试。
+### 3.3 母线电流的时序
 
-代价是调用顺序与频率需由用户保证，参见[第 6 章](#6-数据流与调用时序)。
+`idc` 必须在控制器之后、`safety` 之前算，顺序不能换。
+
+`safety` 跳闸会把本周期输出改成零矢量。如果先让 `safety` 置零，再拿置零后的占空比算 `idc`，跳闸周期算出的 `idc` 就是 0；下一周期保护看不到超限，输出恢复，再下一周期又跳闸，保护变成隔周触发，平均输出还有一半，等于失效。用本周期、置零前的占空比，跳闸后 `idc` 仍然保持，保护才锁得住。
+
+因此：
+
+- 控制器里读到的 `idc` 晚一个周期，做前馈或软保护够用；
+- `safety` 里读到的是本周期值，没有延迟。
+
+公式见 [6.6](#66-母线电流重构)。
+
+### 3.4 回调与返回值
+
+| 回调 | 必需 | 返回非 0 的效果 |
+|---|---|---|
+| `pwm_set` | 是 | 无返回值。归一化占空比写进定时器 |
+| `cur_ctrl` | 是 | 本周期 `vq/vd` 置零 |
+| `lpf_iqd` | 否 | 返回非 0 时忽略滤波结果，保留原始 `iq/id` |
+| `safety` | 否 | 本周期输出零矢量 |
+
+`qfoc_base_init()` 要求 `pwm_set` 和 `cur_ctrl` 非空，否则返回 -1。
+
+`qfoc_base` 不保存故障：`safety` 每个周期都会重新调用，条件消失就恢复输出。要锁存和错误码，用 `qfoc`。
+
+`qfoc_base_update()` 的返回值来自 SVM：`vdc <= 0` 时返回 -1，否则返回 0。`safety` 跳闸不会改变返回值，只在当周期把电压置零。要看跳闸状态，请在回调里自己记录，或者改用 `qfoc` 层。
 
 ---
 
-## 3. 第一层：qfoc_core
+## 4. 外环
 
-### 3.1 职责
-
-将 $(v_q, v_d)$ 电压指令与电角度转换为三路 PWM 占空比。无状态、无电机参数。
-
-### 3.2 数据类型
-
-```c
-typedef float fp_t;          /* 全框架统一浮点类型 */
-
-typedef struct {
-    fp_t vdc;   /* 母线电压，必须 > 0 */
-    fp_t edeg;  /* 电角度，单位：度 */
-    fp_t vq;    /* q 轴电压指令 */
-    fp_t vd;    /* d 轴电压指令 */
-    void (*pwm_set)(fp_t va_norm, fp_t vb_norm, fp_t vc_norm);  /* 占空比 [0,1] */
-} QFocCore;
-```
-
-### 3.3 API
-
-```c
-int qfoc_core_init(QFocCore *core, void (*pwm_set)(fp_t, fp_t, fp_t));
-int qfoc_core_update(QFocCore *core, fp_t vdc, fp_t edeg);   /* 逆Park + SVM + 输出 */
-int qfoc_core_vqd_set(QFocCore *core, fp_t vq, fp_t vd);     /* 设置电压指令 */
-int qfoc_core_axis_align(QFocCore *core, fp_t vdc, fp_t edeg, fp_t vd);  /* 强制 vq=0 */
-```
-
-### 3.4 Clarke 变换约定
-
-```c
-alpha = (a - 0.5*(b+c)) * 2/3;
-beta  = (√3/2)*(b - c) * 2/3;
-```
-
-系数 $2/3$ 使 $\alpha\beta$ 幅值等于相幅值，称为幅值不变型（另一种约定为功率不变型，系数 $\sqrt{2/3}$）。QFOC 全程采用幅值不变型，以下三处均依赖该约定：
-
-| 依赖项 | 表达式 | 所在层 |
-|---|---|---|
-| 相电流峰值（过流保护） | $\sqrt{i_d^2+i_q^2}$ | `qfoc` |
-| 母线电流（功率平衡） | $i_{dc}=\dfrac{3}{2}\cdot\dfrac{v_di_d+v_qi_q}{v_{dc}}$ | `qfoc_base` |
-| SVM 线性区上限 | $v_{dc}/\sqrt3$ | `qfoc_core` |
-
-若改成功率不变型（系数 $\sqrt{2/3}$），上表三处必须同时修改，否则功率估算与保护阈值将成比例失准。
-
-### 3.5 SVM
-
-`qfoc_svm()` 以最小-最大零序注入实现空间矢量调制（SVPWM）。下面给出其数学原理与实现对应。
-
-#### 3.5.1 空间矢量
-
-三相桥的三个桥臂共 6 个开关管，组合出 8 种开关状态，对应 6 个非零矢量与 2 个零矢量。每个非零矢量的方向固定、幅值相同：
-
-$$
-V_k = \frac{2}{3}V_{dc}\,e^{j\frac{k\pi}{3}}, \qquad k = 0 \ldots 5
-$$
-
-在一个 PWM 周期 $T_s$ 内，目标矢量 $V_{ref}$ 由相邻两个非零矢量与零矢量按时间平均合成：
-
-$$
-V_{ref}\,T_s = V_k\,T_k + V_{k+1}\,T_{k+1} + V_0\,T_0,
-\qquad T_k + T_{k+1} + T_0 = T_s
-$$
-
-6 个非零矢量的端点构成一个正六边形。六边形的内切圆半径即线性调制区的上限：
-
-$$
-\lvert V_{ref} \rvert_{max} = \frac{2}{3}V_{dc}\cos 30^\circ
-= \frac{2}{3}V_{dc}\cdot\frac{\sqrt3}{2} = \frac{V_{dc}}{\sqrt3}
-$$
-
-#### 3.5.2 最小-最大注入与 SVPWM 的等价性
-
-逆 Clarke 得到的三相电压之和恒为零：
-
-$$
-v_a = v_\alpha,\qquad
-v_b = -\tfrac12 v_\alpha + \tfrac{\sqrt3}{2}v_\beta,\qquad
-v_c = -\tfrac12 v_\alpha - \tfrac{\sqrt3}{2}v_\beta
-$$
-
-由于线电压只取决于相间差值，可以给三相同时叠加一个**共模（零序）电压** $v_0$ 而不改变电机所感受到的电压：
-
-$$
-v_x' = v_x + v_0, \qquad x \in \{a, b, c\}
-$$
-
-唯一的约束是归一化占空比必须落在 $[0,1]$：
-
-$$
-0 \le \frac{v_x + v_0}{V_{dc}} + 0.5 \le 1, \qquad \forall x
-$$
-
-取
-
-$$
-v_0 = -\frac{v_{max}+v_{min}}{2}
-$$
-
-即可让三相电压关于零对称，并在可用区间内居中：
-
-$$
-v_{max}' = \frac{v_{max}-v_{min}}{2}, \qquad
-v_{min}' = -\frac{v_{max}-v_{min}}{2}
-$$
-
-此时两个极端占空比满足 $d_{max} + d_{min} = 1$，即关于 0.5 对称，这正是零矢量在开关周期两端**均分**的七段式 SVPWM 的特征。因此最小-最大注入与 SVPWM 在输出上完全等价。
-
-注入的零序分量是一个三倍频（triplen）波形，周期为基波的 $1/3$。设相电压幅值为 $A$，则在 $\theta \in [0^\circ, 60^\circ]$ 内
-
-$$
-v_0(\theta) = -\frac{A}{2}\cos(\theta + 60^\circ)
-$$
-
-峰值约为 $A/4$。由于该波形只含 3 的倍数次谐波，它不产生任何线电压畸变，仅改变各相相对于母线中点的电位。
-
-#### 3.5.3 线性区上限
-
-上节的约束要求 $\lvert v_x' \rvert \le V_{dc}/2$。对幅值为 $A$ 的对称三相电压，三相电压最大值与最小值之差在整周期内的最大值为 $\sqrt3 A$，居中后极值为其一半：
-
-$$
-\lvert v_x' \rvert_{max} = \frac{\sqrt3\,A}{2} \le \frac{V_{dc}}{2}
-\quad\Longrightarrow\quad
-A \le \frac{V_{dc}}{\sqrt3}
-$$
-
-因此允许的电压矢量模长上限为 $V_{dc}/\sqrt3 \approx 0.577\,V_{dc}$。与纯正弦 PWM（$A \le V_{dc}/2$）相比：
-
-$$
-\frac{V_{dc}/\sqrt3}{V_{dc}/2} = \frac{2}{\sqrt3} \approx 1.155
-$$
-
-即线性区提升约 15.5%，这是零序注入带来的全部收益。
-
-#### 3.5.4 实现对应
-
-```c
-int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va, fp_t *vb, fp_t *vc)
-{
-    /* 1. 圆形限幅：模长上限 vdc/sqrt(3)，等比缩放以保持方向 */
-    fp_t vlim = vdc * QFOC_ONE_BY_SQRT3_;
-    fp_t vmag = sqrt_(vq * vq + vd * vd);
-    if(vmag > vlim) {
-        vq = vlim * vq / vmag;
-        vd = vlim * vd / vmag;
-    }
-
-    /* 2. 逆 Park：(d, q) -> (alpha, beta) */
-    fp_t alpha = -vq * sin_(edeg) + vd * cos_(edeg);
-    fp_t beta  =  vq * cos_(edeg) + vd * sin_(edeg);
-
-    /* 3. 逆 Clarke + 最小-最大零序注入 */
-    return svm_minmax_(vdc, alpha, beta, va, vb, vc);
-}
-```
-
-各步与公式的对应：
-
-| 步骤 | 对应关系 | 依据 |
-|---|---|---|
-| 1. 限幅 | 模长上限 $V_{dc}/\sqrt3$ | [3.5.3](#353-线性区上限) |
-| 2. 逆 Park | $(v_d, v_q) \to (v_\alpha, v_\beta)$ | 旋转坐标系回到静止坐标系 |
-| 3. 注入 | $v_0 = -\dfrac{v_{max}+v_{min}}{2}$ | [3.5.2](#352-最小-最大注入与-svpwm-的等价性) |
-
-几点实现说明：
-
-- **限幅在 $d/q$ 系中完成**。Park 是纯旋转，不改变矢量模长，因此在 $(d,q)$ 或 $(\alpha,\beta)$ 中限幅等价。在逆 Park 之前限幅可以省去一次反三角运算。
-- **限幅采用圆而非六边形**。圆限幅实现简单、任意角度下最大输出一致，且限幅时保持方向不变。代价是放弃六边形顶角处额外的 $\frac{2}{3}V_{dc}$ 输出能力（相对内切圆再提升约 15%），该区域属于过调制。
-- **不支持过调制**。$V_{ref}$ 的模长被限制在内切圆内，不会进入圆与六边形之间的过调制区。
-- **不检查除零以外的 $vdc$ 异常**。`svm_minmax_()` 在 $vdc \le 0$ 时输出三相为 0 并返回 -1，因此母线掉电时不会产生 NaN。
-
-### 3.6 数学辅助
-
-| 函数 | 说明 |
-|---|---|
-| `qfoc_sin` / `qfoc_cos` | 1° 分辨率查表加线性插值，含符号折叠 |
-| `qfoc_deg_norm` / `qfoc_rad_norm` | 角度归一化到 $[0,360)$ / $[0,2\pi)$ |
-| `qfoc_abs` / `qfoc_clamp` / `qfoc_fmod` | 基本算术，避免依赖 libm |
-| `qfoc_deg2rad` / `qfoc_rad2deg` | 角度单位换算 |
-
-所有角度参数均为电角度、单位为度，函数名含 `rad` 者除外。
-
----
-
-## 4. 第二层：qfoc_base
-
-### 4.1 职责
-
-将 `qfoc_core` 的无状态原语组织为可用的电流环：给定 $i_q^*, i_d^*$ 输出 PWM。
-
-### 4.2 状态快照
-
-```c
-typedef struct {
-    fp_t vdc;          /* 母线电压 */
-    fp_t ia, ib, ic;   /* 三相实测电流 */
-    fp_t iq, id;       /* d/q 实测电流 */
-    fp_t idc;          /* 母线电流（由功率平衡反推） */
-
-    fp_t qref, dref;   /* d/q 电流给定 */
-} QFocBaseStates;
-```
-
-### 4.3 类型与实例
-
-```c
-typedef void (*QFocPwmSet)(fp_t va_norm, fp_t vb_norm, fp_t vc_norm);
-typedef int (*QFocBaseCtrl)(void *ctx, const QFocBaseStates *states, fp_t *vq, fp_t *vd);
-typedef int (*QFocBaseSafe)(void *ctx, const QFocBaseStates *states);
-
-typedef struct {
-    QFocCore core;
-    QFocBaseStates states;
-    QFocBaseCtrl controller;  /* 必需 */
-    QFocBaseSafe safety;      /* 可选，NULL 表示不启用保护 */
-    void *ctx;
-} QFocBase;
-```
-
-### 4.4 API
-
-```c
-int qfoc_base_init(QFocBase *foc, void *ctx, QFocPwmSet pwm_set,
-                   QFocBaseCtrl controller, QFocBaseSafe safety);
-int qfoc_base_update(QFocBase *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t ic);
-int qfoc_base_iqd_set(QFocBase *foc, fp_t iq, fp_t id);
-```
-
-### 4.5 `qfoc_base_update()` 执行顺序
+### 4.1 级联结构
 
 ```mermaid
-graph TD
-    A["1. 保存 ia/ib/ic 与 vdc"] --> B["2. Clarke + Park，得 iq/id"]
-    B --> C["3. controller()，得 vq/vd"]
-    C --> D["4. 由 vq/vd 与 iq/id 反推 idc"]
-    D --> E["5. safety()"]
-    E --> F["6. 逆 Park + SVM + pwm_set"]
+flowchart LR
+    POSREF["pos_ref"] --> POSCTRL["pos_ctrl"]
+    POSCTRL -->|"vel_ref"| VELCTRL["vel_ctrl"]
+    VELCTRL -->|"iq_ref"| CURCTRL["cur_ctrl"]
+    CURCTRL -->|"vq, vd"| CORE["qfoc_core"]
+    POS["pos"] --> POSCTRL
+    VEL["vel"] --> VELCTRL
+    CUR["iq, id"] --> CURCTRL
 ```
 
-#### `iq`/`id` 由框架计算
+电流环产生转矩。表贴式 PMSM 在 `id = 0` 时：
 
-回调直接获得变换后的 `iq`/`id`，无需在每个控制器中重复实现 Clarke/Park，也避免不同实现之间变换系数不一致。
+$$
+\tau = K_t i_q
+$$
 
-#### `idc` 由功率平衡反推
+所以速度环的输出可以直接当 `iq_ref`。位置环输出 `vel_ref`，速度环再输出 `iq_ref`。速度环只写 `iq_ref`，不动 `id_ref`；需要弱磁时用 `qfoc_iqd_set()` 单独设置 `id_ref`。
 
-三相逆变器从母线获取的功率等于三相瞬时功率之和，在幅值不变的 d/q 坐标系下表示为：
-
-$$i_{dc}=\frac{p}{v_{dc}}=\frac{3}{2}\cdot\frac{v_d i_d+v_q i_q}{v_{dc}}$$
-
-该式计算量仅为数次乘法与一次除法，无需再次调用 SVM，适合在电流环中断内执行。
-
-#### `idc` 计算位置
-
-`idc` 在控制器之后、safety 之前计算。这一顺序不可调换。
-
-`safety` 跳闸时会将 `vq`/`vd` 置零，而置零后的值才是最终写入 `core` 的值。若改用 `core.vq`/`core.vd`（即上一周期 `safety` 处理后的值）反推当前 `idc`：
-
-| 周期 | `core.vq/vd` | 反推 `idc` | safety 判断 | 结果 |
-|---|---|---|---|---|
-| k | 正常 | 偏大 | 跳闸 | 电压置零 |
-| k+1 | 0 | 0 | 正常 | 不跳闸，恢复输出 |
-| k+2 | 正常 | 偏大 | 跳闸 | 电压置零 |
-| k+3 | 0 | 0 | 正常 | 恢复 |
-
-此时保护间隔一个周期触发一次，平均输出仍为额定值的一半，保护实际失效。
-
-当前实现使用本周期、`safety` 置零之前的局部变量 `vq`/`vd`：
-
-| 周期 | 本周期 `vq/vd` | 反推 `idc` | safety 判断 |
-|---|---|---|---|
-| k | 正常 | 偏大 | 跳闸 |
-| k+1 | 控制器仍输出正常电压 | 偏大 | 保持跳闸 |
-| k+2 | 同上 | 偏大 | 保持跳闸 |
-
-保护一旦触发即保持，不会自行抖动。
-
-由此产生两点时序特性：
-
-- 控制器在 `idc` 计算之前执行，因此读取到的是上一周期的 `idc`，存在一个周期延迟，对前馈或软保护足够；
-- `safety` 读取的是本周期的 `idc`，无延迟。
-
-#### 其它约定
-
-| 项 | 说明 |
-|---|---|
-| `idc` 符号 | 正值为电动（从母线取电），负值为回馈制动；阈值判断建议取绝对值 |
-| 计算前提 | 假设逆变器无损且调制器未饱和。饱和时估算值偏大，对过流保护偏保守 |
-
----
-
-## 5. 第三层：qfoc
-
-### 5.1 职责
-
-在 `qfoc_base` 基础上提供完整电机控制器所需的要素：级联控制结构、电机参数、安全限值与错误处理。
-
-### 5.2 电机参数
-
-```c
-typedef struct {
-    /* 机械 */
-    size_t PP;   /* 极对数 (required) */
-    fp_t GR;     /* 减速比，电机轴→输出轴 (required, 无则 1.0) */
-    fp_t Jm;     /* 转动惯量 kg·m² (optional) */
-
-    /* 电气 */
-    fp_t Kt;     /* 转矩常数 Nm/A (required) */
-    fp_t Ke;     /* 反电动势常数 V·s/rad (required) */
-    fp_t Ls;     /* 相电感 H (optional) */
-    fp_t Rs;     /* 相电阻 Ω (optional) */
-    fp_t psi;    /* 磁链 Wb (optional) */
-} QFocMotor;
-```
-
-`Rs`/`Ls`/`psi` 标记为可选，因为它们仅在前馈解耦等算法中需要，纯 PI 控制器不使用。
-
-### 5.3 安全限值
-
-```c
-typedef struct {
-    fp_t idc_max;    /* 最大相电流 A，<=0 = 不限 */
-    fp_t vdc_max;    /* 最大母线电压 V，<=0 = 不限 */
-    fp_t vel_max;    /* 最大速度，<=0 = 不限 */
-    fp_t pos_max[2]; /* 位置范围 [下限, 上限]，[0,0] = 不限 */
-
-    size_t i2t_period; /* 热积累窗口，单位：控制周期数 */
-    fp_t i2t_max;      /* 最大 I²t 平均值，<=0 = 不限 */
-} QFocLimits;
-```
-
-### 5.4 回调表
-
-```c
-typedef struct {
-    QFocPwmSet  pwm_set;    /* 必需 */
-    QFocBaseSafe safety;    /* 可选，NULL 表示使用内置联锁 */
-    QFocBaseCtrl cur_ctrl;  /* 必需 */
-    QFocVelCtrl  vel_ctrl;  /* 可选 */
-    QFocPosCtrl  pos_ctrl;  /* 可选 */
-} QFocOps;
-
-typedef int (*QFocVelCtrl)(void *ctx, const QFocStates *states, fp_t *iq);
-typedef int (*QFocPosCtrl)(void *ctx, const QFocStates *states, fp_t *vref);
-```
-
-电流环的三个回调直接复用 `qfoc_base` 的 typedef，因此签名与内层保持一致，修改 `qfoc_base` 时 `qfoc` 会自动同步。
-
-### 5.5 外环状态
-
-```c
-typedef struct {
-    fp_t pos, vel;      /* 实测位置 / 速度 */
-    fp_t pref, vref;    /* 位置给定 / 速度给定（同时作为位置环输出） */
-    const QFocBaseStates *base;  /* 只读的电流环状态 */
-} QFocStates;
-```
-
-`base` 为 `const` 指针，因此外环回调既不能修改外环状态，也无法访问内环的可写状态。
-
-### 5.6 顶层实例
-
-```c
-typedef struct {
-    QFocBase base;            /* 内嵌电流环机制，用户上下文也保存在其中 */
-    QFocStates states;        /* 外环状态 */
-    const QFocLimits *limits;
-    const QFocMotor *motor;
-    const QFocOps *ops;
-    QFocError error;          /* 锁存错误 */
-    fp_t i2t_i2;              /* I²t 累加器 */
-    size_t i2t_cnt;
-} QFoc;
-```
-
-三张配置表均为 `const` 指针，配置由用户持有，框架只保存引用。用户上下文保存在内嵌的 `QFocBase` 中，见 [2.4](#24-上下文指针-ctx)。
-
-### 5.7 API
-
-```c
-int qfoc_init(QFoc *foc, void *ctx, const QFocMotor *motor,
-              const QFocOps *ops, const QFocLimits *limits);
-
-/* 外环更新 */
-int qfoc_kinematics_update(QFoc *foc, fp_t pos, fp_t vel);
-int qfoc_pos_set(QFoc *foc, fp_t pos);
-int qfoc_vel_set(QFoc *foc, fp_t vel);
-int qfoc_iqd_set(QFoc *foc, fp_t iq, fp_t id);
-
-/* 控制环 */
-int qfoc_ploop_update(QFoc *foc);
-int qfoc_vloop_update(QFoc *foc);
-int qfoc_iloop_update(QFoc *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t ic);
-
-/* 辅助 */
-int qfoc_align(QFoc *foc, fp_t vdc, fp_t edeg, fp_t vd);
-int qfoc_error_clear(QFoc *foc);
-```
-
-### 5.8 级联结构
-
-```mermaid
-graph LR
-    P["qfoc_ploop_update<br/>位置误差 → vref<br/>最慢"] --> V["qfoc_vloop_update<br/>速度误差 → iq<br/>居中"]
-    V --> I["qfoc_iloop_update<br/>电流环 → PWM<br/>最快 / ISR"]
-```
-
-每环均可独立使用：
+三层可以从内到外逐层加：
 
 | 应用 | 需要调用 |
 |---|---|
-| 转矩控制 | `qfoc_iloop_update()` |
+| 转矩 | `qfoc_iqd_set()` + `qfoc_iloop_update()` |
 | 调速 | 加 `qfoc_vloop_update()` |
-| 定位 | 加 `qfoc_ploop_update()` |
+| 定位 | 再加 `qfoc_ploop_update()`，位置环写 `vel_ref`，仍由速度环产生 `iq_ref` |
 
-### 5.9 回调行为
+转矩模式和速度环不要同时用：速度环每周期会覆盖 `iq_ref`。同理，配了 `pos_ctrl` 之后位置环每周期覆盖 `vel_ref`，`qfoc_vel_set()` 就不再起作用。
 
-`cur_ctrl`、`safety`、`vel_ctrl`、`pos_ctrl` 都是普通回调，接收到 `qfoc_init()` 传入的上下文。相对于直接调用，框架额外附加以下行为：
+### 4.2 外环状态 `QFocStates`
 
-| 回调 | 附加行为 |
+| 字段 | 含义 |
 |---|---|
-| `cur_ctrl` | `foc->error` 非零时不被调用，输出保持为零 |
-| `safety` | `ops->safety` 为 NULL 时改用内置联锁；返回非 0 时锁存跳闸 |
-| `vel_ctrl` / `pos_ctrl` | `foc->error` 非零时不更新 |
+| `pos` / `vel` | 实测位置 / 速度，由 `qfoc_feedback_update()` 写入 |
+| `pos_ref` | 位置给定，`qfoc_pos_set()` |
+| `vel_ref` | 速度给定，`qfoc_vel_set()` 或位置环输出 |
+| `cur_states` | 只读的电流环状态 |
+| `error` | 锁存故障码，`QFOC_ERROR_NONE` 为正常 |
 
-### 5.10 电角度处理
+### 4.3 调用频率与顺序
 
-`qfoc_iloop_update()` 由调用者传入 `edeg`，而非内部推导。原因是机械位置 `pos` 可能指转子轴，也可能指输出轴（取决于 `GR` 的定义），其换算关系随应用而异。
-
-同理，`qfoc_align()` 不保存对齐得到的角度偏移。对齐完成后由调用者重建基准，例如编码器清零或重置电角度参考。
-
----
-
-## 6. 数据流与调用时序
-
-### 6.1 完整数据流
-
-```mermaid
-graph TD
-    HW["硬件<br/>ADC 电流 / 编码器 / 母线电压"]
-    HW --> K["qfoc_kinematics_update<br/>pos, vel"]
-    HW --> I["qfoc_iloop_update<br/>vdc, edeg, ia, ib, ic"]
-
-    K --> PL["pos_ctrl → vref"]
-    PL --> VL["vel_ctrl → iq"]
-    VL --> REF["qfoc_base_iqd_set<br/>qref/dref"]
-    I --> REF
-
-    REF --> B["qfoc_base_update"]
-    B --> CC["cur_ctrl → vq,vd"]
-    CC --> IDC["功率平衡 → idc"]
-    IDC --> SF["safety → 可能跳闸"]
-    SF --> SVM["SVM"]
-    SVM --> PWM["pwm_set → 定时器"]
-```
-
-### 6.2 建议调用频率
-
-| 函数 | 频率 | 位置 |
+| 函数 | 建议频率 | 放在哪 |
 |---|---|---|
-| `qfoc_iloop_update()` | 最高（如 10–20 kHz） | PWM / ADC 中断 |
-| `qfoc_vloop_update()` | 居中（如 1–2 kHz） | 定时任务 |
-| `qfoc_ploop_update()` | 最低（如 1 kHz） | 定时任务 |
-| `qfoc_kinematics_update()` | 与位置环同频 | 定时任务开头 |
+| `qfoc_iloop_update()` | 最高，如 10–20 kHz | PWM / ADC 中断 |
+| `qfoc_vloop_update()` | 居中，如 1–2 kHz | 定时任务 |
+| `qfoc_ploop_update()` | 最低，如 1 kHz | 定时任务 |
+| `qfoc_feedback_update()` | 和外环同频 | 定时任务开头 |
 
-### 6.3 调用顺序
-
-`qfoc_iloop_update()` 内部调用 `qfoc_base_update()`，后者以 `states.qref`/`dref` 作为电流给定。因此外环必须先于电流环更新：
+外环先更新，电流环后执行：
 
 ```c
-/* 正确：先更新给定，再执行电流环 */
-qfoc_kinematics_update(&foc, pos, vel);
-qfoc_ploop_update(&foc);        /* 写入 vref */
-qfoc_vloop_update(&foc);        /* 写入 qref */
-qfoc_iloop_update(&foc, ...);   /* 使用 qref */
+/* 正确 */
+qfoc_feedback_update(&foc, pos, vel);
+qfoc_ploop_update(&foc);        /* 写 vel_ref */
+qfoc_vloop_update(&foc);        /* 写 iq_ref */
+qfoc_iloop_update(&foc, ...);   /* 消费 iq_ref */
 ```
 
 ```c
-/* 错误：电流环先执行，速度环的更新延迟一个周期生效 */
+/* 错误：电流环先用上一周期的给定，速度环更新晚一拍生效 */
 qfoc_iloop_update(&foc, ...);
 qfoc_vloop_update(&foc);
 ```
 
-若电流环运行于中断、外环运行于任务，该顺序由中断抢占关系自动满足；此时外环写入 `qref` 的操作需要是原子的。
+电流环在中断、外环在任务时，抢占关系自动满足顺序。此时外环写 `iq_ref` 要保证 float 写入是原子的，或者用临界区。
+
+### 4.4 回调异常
+
+| 回调 | 附加行为 |
+|---|---|
+| `cur_ctrl` | `error` 非零时不调用；`qfoc_iloop_update()` 返回 -1，PWM 停在跳闸周期写入的零矢量 |
+| `safety` | 为 NULL 时用内置保护；返回非 0 时锁存跳闸 |
+| `vel_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_vloop_update()` 返回 -1；返回非 0 时把 `iq_ref` 清零并返回 -1，`id_ref` 保持不变 |
+| `pos_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_ploop_update()` 返回 -1；返回非 0 时把 `vel_ref` 清零并返回 -1 |
+
+外环控制器返回非 0 时，框架不会沿用上一周期的旧给定，避免故障后继续加速。
 
 ---
 
-## 7. 安全与错误处理
+## 5. 保护与故障
 
-### 7.1 错误码
+### 5.1 限值 `QFocLimits`
 
-```c
-typedef enum {
-    QFOC_ERROR_NONE = 0,
-    QFOC_ERROR_OVER_IDC = -1,     /* 过流 */
-    QFOC_ERROR_OVER_VDC = -2,     /* 过压 */
-    QFOC_ERROR_OVER_THERMAL = -3, /* I²t 过热 */
-    QFOC_ERROR_OVER_VEL = -4,     /* 超速 */
-    QFOC_ERROR_OVER_POS = -5,     /* 超程 */
-    QFOC_ERROR_PHASE = -6,        /* 相位 / 换相故障 */
-    QFOC_ERROR_PARAM = -7,        /* 参数或配置无效 */
-    QFOC_ERROR_SAFETY = -8,       /* 用户 safety 回调报告故障 */
-} QFocError;
-```
+| 字段 | 含义 | 关闭方式 |
+|---|---|---|
+| `iph_max` | 相电流峰值上限，A | `<= 0` |
+| `vdc_max` | 母线电压上限，V | `<= 0` |
+| `vel_max` | 速度上限 | `<= 0` |
+| `pos_min` / `pos_max` | 位置范围 | `pos_min >= pos_max` |
+| `i2t_window` | 热积累窗口，单位：控制周期数 | `0` |
+| `i2t_max` | 窗口内平均 I² 上限，A² | `<= 0` |
+| `safety_div` | 慢检查分频：`vdc`/`iph` 每周期查，`vel`/`pos`/I²t 判断每 N 次查 | `0` 或 `1` |
 
-`NONE` 为 0 表示无错误，其余取负值，可直接作为函数返回值。
+用 designated initializer 时，没写的字段一定是 0。0 表示关闭检查，不是“安全默认值”。只填两个字段时，其余保护是不生效的。
 
-### 7.2 safety 的三种配置
+### 5.2 内置保护
+
+`ops.safety` 为 NULL 时启用，只在 `qfoc` 层有；`qfoc_base` 不做限值检查。
+
+| 频率 | 检查 | 错误码 |
+|---|---|---|
+| 每周期 | `vdc > vdc_max` | `QFOC_ERROR_OVER_VDC` |
+| 每周期 | `iq² + id² > iph_max²` | `QFOC_ERROR_OVER_IPH` |
+| 每 `safety_div` 次 | `abs(vel) > vel_max` | `QFOC_ERROR_OVER_VEL` |
+| 每 `safety_div` 次 | `pos` 超出 `[pos_min, pos_max]` | `QFOC_ERROR_OVER_POS` |
+| 每 `safety_div` 次评估 | 窗口平均 `iq² + id² > i2t_max` | `QFOC_ERROR_OVER_THERMAL` |
+
+同一周期首个命中的错误码生效，后面的不覆盖。过压优先于过流，机械量和热保护排在后面。
+
+过压、过流必须和电流环同频；速度、位置、热时间常数大，按分频查可以省 ISR 时间。I²t 的累加仍然每周期进行，`safety_div` 只推迟判断时刻，但窗口长度会向上取整到 `safety_div` 的整数倍，见 [5.3](#53-热积累-i2t)。
+
+过流比较平方值，不在 ISR 里开方。保护看的是实测 `iq/id` 和母线电压，不是电压指令。
+
+`safety_div` 为 0 或 1 时全部每周期执行。
+
+### 5.3 热积累 I2t
+
+每个控制周期累加 `iq² + id²`，前提是 `i2t_max > 0` 且 `i2t_window > 0`。窗口满后，在慢检查点算平均值并和 `i2t_max` 比较，然后清零重新累加。
+
+有效窗口长度：
+
+$$
+N = \left\lceil \frac{i2t\_window}{safety\_div} \right\rceil \times safety\_div,
+\qquad t_{window} = N \cdot T_s
+$$
+
+`safety_div` 为 0 或 1 时就是 `i2t_window`。例如 20 kHz、窗口 40000、div 10，对应 2 s。窗口太短容易误触发，太长响应慢，按电机热时间常数选；建议把 `i2t_window` 取成 `safety_div` 的整数倍。
+
+平均值判断避免单次采样误触发。改 `i2t_window` 或 `i2t_max` 时要手动清零 `foc.i2t_acc`、`foc.i2t_cnt`，否则旧窗口的数据会拿去和新阈值比较。
+
+### 5.4 自定义保护
 
 | 配置 | 行为 |
 |---|---|
-| `ops->safety = NULL` | 使用内置联锁，按 `QFocLimits` 逐项检查并锁存对应错误码 |
-| `ops->safety = fn`，返回 0 | 不跳闸 |
-| `ops->safety = fn`，返回非 0 | 本周期强制零电压并锁存；回调若已写入具体错误码则保留，否则记为 `QFOC_ERROR_SAFETY` |
+| `safety = NULL` | 用内置保护 |
+| `safety = fn`，返回 0 | 不跳闸 |
+| `safety = fn`，返回非 0 | 锁存跳闸。回调写了具体错误码就保留，没写记 `QFOC_ERROR_SAFETY` |
 
-### 7.3 内置联锁检查项
+配了自己的 `safety` 后，内置检查完全不再执行。要保留内置检查，就在回调里自己查一遍。
 
-| 检查 | 依据 | 错误码 |
-|---|---|---|
-| 母线过压 | `states.vdc` 与 `vdc_max` | `OVER_VDC` |
-| 相电流过流 | `iq² + id²` 与 `idc_max²`（比较平方值，避免在 ISR 内开方） | `OVER_IDC` |
-| 超速 | `states.vel` 与 `vel_max` | `OVER_VEL` |
-| 超程 | `states.pos` 与 `pos_max[]` | `OVER_POS` |
-| 过热 | 窗口内 `iq² + id²` 均值与 `i2t_max` | `OVER_THERMAL` |
+`ctx` 是初始化时传入的用户上下文。下面用包含 `QFoc` 的实例结构体做示例：
 
-约定：某项限值为 0 或负值（位置区间为空）时，对应检查关闭。因此仅需过流保护的配置同样有效。
+```c
+static int owner_safety(void *ctx, const QFocBaseStates *s)
+{
+    Axis *a = ctx;
+    fp_t iph2 = s->iq * s->iq + s->id * s->id;
 
-I²t 采用窗口平均值而非瞬时值，以反映持续过载，避免单次采样误触发。
+    if(a->foc.limits.iph_max > 0.0f &&
+       iph2 > a->foc.limits.iph_max * a->foc.limits.iph_max) {
+        a->foc.states.error = QFOC_ERROR_OVER_IPH;
+        return -1;
+    }
+    if(s->vdc < 12.0f) {
+        a->foc.states.error = QFOC_ERROR_OVER_VDC;
+        return -1;
+    }
+    return 0;
+}
+```
 
-### 7.4 输出门控
+对应的初始化：
 
-`foc->error` 置位后，框架在三处按以下方式响应：
+```c
+static const QFocOps ops = {
+    .pwm_set  = owner_pwm_set,
+    .cur_ctrl = owner_cur_ctrl,
+    .safety   = owner_safety,
+};
+
+qfoc_init(&g_axis.foc, &g_axis, &ops, &limits);
+```
+
+回调里可以直接写 `a->foc.states.error`。派发函数在回调返回后检查：`error` 仍为 `NONE` 才写 `QFOC_ERROR_SAFETY`，所以回调写过的具体错误码不会被覆盖。
+
+### 5.5 故障锁存
+
+`states.error` 置位后：
 
 | 位置 | 行为 |
 |---|---|
-| 电流环回调 | 不再被调用，输出保持为零电压 |
-| safety 回调 | 不再被调用；跳闸状态保持，即使故障条件已消失 |
-| 速度环、位置环 | 不再更新，避免积分器在输出关闭期间累积 |
+| 电流环 | `qfoc_iloop_update()` 直接返回 -1，不调用 `cur_ctrl`，也不再调用 `pwm_set()` |
+| PWM | 保持在跳闸周期写入的零矢量：三相 0.5 占空比；如果跳闸时 `vdc <= 0`，则是 0 占空比 |
+| `safety` | 不再调用，跳闸状态保持 |
+| 速度环 / 位置环 | 不更新，避免积分器在输出关闭时继续累积 |
+| 对齐 | `qfoc_axis_align()` 返回 -1，不输出 |
 
-由此保证：故障时输出固定为零电压，不会周期性通断；恢复前必须先清除错误。
+输出不会周期性通断。跳闸当次调用可能仍返回 0（SVM 成功执行），从下一次开始返回 -1。判断故障请读 `foc->states.error`，不要只看返回值。
 
-### 7.5 清除错误
-
-```c
-int qfoc_error_clear(QFoc *foc);
-```
-
-除清除 `error` 外，还会重置 I²t 窗口，避免清除热故障后立即再次触发。
-
-### 7.6 故障处理流程
-
-```mermaid
-graph TD
-    DET["safety 检测到异常"] --> LATCH["锁存 foc->error"]
-    LATCH --> ZERO["输出固定为零电压"]
-    ZERO --> CHECK["用户检查 foc->error"]
-    CHECK --> REPAIR["排除故障原因"]
-    REPAIR --> CLR["qfoc_error_clear()"]
-    CLR --> RESUME["恢复输出"]
-```
-
-恢复电机前必须检查并清除 `foc->error`，否则输出始终为零。
-
----
-
-## 8. 用法与示例
-
-### 8.1 最小系统（`qfoc_core`）
-
-直接给定 $v_q$、$v_d$ 开环运行：
+### 5.6 清除与恢复
 
 ```c
-#include "qfoc_core.h"
-
-static void my_pwm_set(fp_t va, fp_t vb, fp_t vc)
-{
-    /* 归一化占空比 [0,1] 映射到定时器比较值 */
-    pwm_set_duty(TIM_CH1, (uint16_t)(va * 1000.0f));
-    pwm_set_duty(TIM_CH2, (uint16_t)(vb * 1000.0f));
-    pwm_set_duty(TIM_CH3, (uint16_t)(vc * 1000.0f));
-}
-
-static QFocCore core;
-
-void foc_start(void)
-{
-    qfoc_core_init(&core, my_pwm_set);
-
-    /* 施加 d 轴电压，将转子拉至已知位置 */
-    qfoc_core_axis_align(&core, vbus_get(), 0.0f, vbus_get() / 3.0f);
-}
-
-/* 电流环中断 */
-void isr_current_loop(void)
-{
-    fp_t vdc  = vbus_get();
-    fp_t edeg = encoder_get_edeg();
-
-    qfoc_core_vqd_set(&core, vdc * 0.5f, 0.0f);
-    qfoc_core_update(&core, vdc, edeg);
-}
+qfoc_error_clear(&foc);
 ```
 
-### 8.2 电流环（`qfoc_base`）
+清除 `states.error`，同时清零 I²t 窗口和慢检查计数器，避免清掉热故障后立刻再次触发。
+
+这四个字段电流环中断也在读写，从任务里调用要关中断或用临界区。
+
+框架不持有 PID 状态。清故障后积分器是否复位由调用者决定。如果外部故障条件仍然存在，下一次检查会立刻重新跳闸。
+
+### 5.7 运行中改限值
+
+`limits` 是普通成员，直接改字段：
 
 ```c
-#include "qfoc_base.h"
-
-typedef struct {
-    TinyPid pid_q;
-    TinyPid pid_d;
-} AxisCtrl;
-
-static AxisCtrl axis;
-
-static int my_controller(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd)
-{
-    AxisCtrl *c = ctx;
-    /* iq/id 已由 qfoc_base 计算完成 */
-    *vq = pid_calc(&c->pid_q, s->qref - s->iq);
-    *vd = pid_calc(&c->pid_d, s->dref - s->id);
-    return 0;
-}
-
-static int my_safety(void *ctx, const QFocBaseStates *s)
-{
-    UNUSED(ctx);
-    return (qfoc_abs(s->idc) > 5.0f) ? -1 : 0;   /* 母线电流超过 5A 跳闸 */
-}
-
-static QFocBase foc;
-
-void foc_init(void)
-{
-    pid_init(&axis.pid_q, 1.0f, 0.05f, 0.0f, 12.0f);
-    pid_init(&axis.pid_d, 1.0f, 0.05f, 0.0f, 12.0f);
-
-    qfoc_base_init(&foc, &axis, my_pwm_set, my_controller, my_safety);
-    qfoc_base_iqd_set(&foc, 1.0f, 0.0f);     /* 1A 转矩电流 */
-}
-
-void isr_current_loop(void)
-{
-    fp_t edeg = encoder_get_edeg();
-    qfoc_base_update(&foc, vbus_get(), edeg, ia_get(), ib_get(), ic_get());
-}
+foc.limits.iph_max = 15.0f;
 ```
 
-### 8.3 转矩模式（`qfoc` + 内置联锁）
+注意事项：
 
-```c
-#include "qfoc.h"
+- 改 `i2t_window` 或 `i2t_max` 时，手动把 `foc.i2t_acc`、`foc.i2t_cnt` 清零。
+- 改 `safety_div` 不需要清计数器，计数到新值后自然生效。
+- 改限值不会自动清 `error`。先放宽限值，再 `qfoc_error_clear()`。
+- 写入不是原子的。电流环中断正在读 `limits` 时改字段，可能读到半新半旧的值。从任务里改要关中断或用临界区。
+- `ops` 也是拷贝。运行中换回调要重新 `qfoc_init()`，这会清零状态和给定。
 
-static int my_cur_ctrl(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd)
-{
-    AxisCtrl *c = ctx;
-    *vq = pid_calc(&c->pid_q, s->qref - s->iq);
-    *vd = pid_calc(&c->pid_d, s->dref - s->id);
-    return 0;
-}
+### 5.8 错误码
 
-static const QFocMotor motor = {
-    .PP = 11, .GR = 1.0f, .Kt = 0.05f, .Ke = 0.0052f,
-    .Rs = 0.5f, .Ls = 0.0003f,
-};
-
-static const QFocLimits limits = {
-    .idc_max = 10.0f,     /* 相电流上限 10 A */
-    .vdc_max = 26.0f,
-    .vel_max = 0.0f,      /* 不限速 */
-    .pos_max = { 0, 0 },  /* 不限位 */
-    .i2t_max = 0.0f,      /* 不启用热保护 */
-};
-
-static const QFocOps ops = {
-    .pwm_set  = my_pwm_set,
-    .safety   = NULL,     /* 使用内置联锁 */
-    .cur_ctrl = my_cur_ctrl,
-    .vel_ctrl = NULL,
-    .pos_ctrl = NULL,
-};
-
-static QFoc foc;
-
-void app_init(void)
-{
-    pid_init(&axis.pid_q, 1.0f, 0.05f, 0.0f, 12.0f);
-    pid_init(&axis.pid_d, 1.0f, 0.05f, 0.0f, 12.0f);
-
-    qfoc_init(&foc, &axis, &motor, &ops, &limits);
-
-    /* 上电对齐，随后重置编码器基准 */
-    qfoc_align(&foc, vbus_get(), 0.0f, 2.0f);
-    os_delay(500);
-    encoder_reset();
-}
-
-void app_set_torque(fp_t iq)
-{
-    qfoc_iqd_set(&foc, iq, 0.0f);
-}
-
-void isr_current_loop(void)
-{
-    fp_t edeg = encoder_get_edeg();
-    qfoc_iloop_update(&foc, vbus_get(), edeg, ia_get(), ib_get(), ic_get());
-}
-```
-
-### 8.4 速度模式（内置联锁）
-
-在转矩模式基础上增加速度环，其余不变：
-
-```c
-static TinyPid pid_vel;
-
-static int my_vel_ctrl(void *ctx, const QFocStates *s, fp_t *iq)
-{
-    UNUSED(ctx);
-    *iq = pid_calc(&pid_vel, s->vref - s->vel);   /* 限幅由 PID 的 olim 完成 */
-    return 0;
-}
-
-static const QFocOps ops = {
-    .pwm_set  = my_pwm_set,
-    .safety   = NULL,          /* 内置联锁 */
-    .cur_ctrl = my_cur_ctrl,
-    .vel_ctrl = my_vel_ctrl,   /* 新增 */
-    .pos_ctrl = NULL,
-};
-
-void app_init(void)
-{
-    pid_init(&pid_vel, 0.5f, 0.02f, 0.0f, 8.0f);   /* 输出限幅 8 A */
-    qfoc_init(&foc, &axis, &motor, &ops, &limits);
-    qfoc_vel_set(&foc, 100.0f);
-}
-
-/* 速度环任务，例如 1 kHz */
-void task_velocity(void)
-{
-    qfoc_kinematics_update(&foc, encoder_get_pos(), encoder_get_vel());
-    qfoc_vloop_update(&foc);   /* 写入 qref，供电流环使用 */
-}
-```
-
-### 8.5 位置模式（完整级联与自定义 safety）
-
-```c
-static TinyPid pid_pos;
-static TinyPid pid_vel;
-
-static int my_pos_ctrl(void *ctx, const QFocStates *s, fp_t *vref)
-{
-    UNUSED(ctx);
-    *vref = pid_calc(&pid_pos, s->pref - s->pos);   /* 位置误差 → 速度给定 */
-    return 0;
-}
-
-static int my_vel_ctrl(void *ctx, const QFocStates *s, fp_t *iq)
-{
-    UNUSED(ctx);
-    *iq = pid_calc(&pid_vel, s->vref - s->vel);     /* 速度误差 → 电流给定 */
-    return 0;
-}
-
-/* 自定义 safety：在内置检查之外附加应用规则 */
-static int my_safety(void *ctx, const QFocBaseStates *s)
-{
-    QFoc *f = ctx;
-
-    /* 使用框架限值 */
-    if(f->limits->idc_max > 0.0f && qfoc_abs(s->idc) > f->limits->idc_max) {
-        f->error = QFOC_ERROR_OVER_IDC;   /* 写入具体错误码 */
-        return -1;
-    }
-    /* 附加规则：母线电压过低 */
-    if(s->vdc < 12.0f) {
-        return -1;                        /* 框架记为 QFOC_ERROR_SAFETY */
-    }
-    return 0;
-}
-
-static const QFocOps ops = {
-    .pwm_set  = my_pwm_set,
-    .safety   = my_safety,
-    .cur_ctrl = my_cur_ctrl,
-    .vel_ctrl = my_vel_ctrl,
-    .pos_ctrl = my_pos_ctrl,
-};
-
-static QFoc foc;
-
-/* 整个框架共用一个用户上下文；本示例中只有 safety 需要访问 QFoc
-   （读取 limits、写入 error），因此将 foc 自身作为用户上下文传入。 */
-void app_init(void)
-{
-    pid_init(&pid_pos, 20.0f, 0.0f, 0.0f, 50.0f);
-    pid_init(&pid_vel,  0.5f,  0.02f, 0.0f, 8.0f);
-    qfoc_init(&foc, &foc, &motor, &ops, &limits);
-    qfoc_pos_set(&foc, 3.14f);
-}
-
-/* 位置环任务，例如 1 kHz */
-void task_position(void)
-{
-    qfoc_kinematics_update(&foc, encoder_get_pos(), encoder_get_vel());
-    qfoc_ploop_update(&foc);   /* 写入 vref */
-    qfoc_vloop_update(&foc);   /* 写入 qref */
-}
-
-/* 电流环中断 */
-void isr_current_loop(void)
-{
-    qfoc_iloop_update(&foc, vbus_get(), encoder_get_edeg(),
-                      ia_get(), ib_get(), ic_get());
-}
-```
-
-### 8.6 直接控制电流
-
-`qfoc` 的内嵌 `QFocBase` 可直接访问，用于绕过外环。例如调试时将外环旁路，自行给定电流：
-
-```c
-void app_set_current(fp_t iq)
-{
-    qfoc_iqd_set(&foc, iq, 0.0f);   /* 绕过速度环与位置环 */
-}
-
-/* 读取内层状态用于监控 */
-void app_monitor(void)
-{
-    const QFocBaseStates *bs = foc.states.base;
-    printf("iq=%.2f id=%.2f idc=%.2f vdc=%.1f\n",
-           bs->iq, bs->id, bs->idc, bs->vdc);
-}
-```
-
----
-
-## 9. API 速查
-
-### 9.1 `qfoc_core`
-
-| 函数 | 说明 |
-|---|---|
-| `qfoc_core_init(core, pwm_set)` | 初始化 |
-| `qfoc_core_update(core, vdc, edeg)` | 逆 Park + SVM + 输出 |
-| `qfoc_core_vqd_set(core, vq, vd)` | 设置 d/q 电压指令 |
-| `qfoc_core_axis_align(core, vdc, edeg, vd)` | 转子对齐（强制 vq = 0） |
-| `qfoc_svm(vdc, vq, vd, edeg, &va, &vb, &vc)` | 独立 SVM |
-| `qfoc_clarke` / `qfoc_iclarke` / `qfoc_park` / `qfoc_ipark` | 坐标变换 |
-| `qfoc_sin` / `qfoc_cos` / `qfoc_abs` / `qfoc_clamp` / `qfoc_fmod` | 数学辅助 |
-| `qfoc_deg_norm` / `qfoc_rad_norm` / `qfoc_deg2rad` / `qfoc_rad2deg` | 角度处理 |
-
-### 9.2 `qfoc_base`
-
-| 函数 | 说明 |
-|---|---|
-| `qfoc_base_init(foc, ctx, pwm_set, controller, safety)` | 初始化 |
-| `qfoc_base_update(foc, vdc, edeg, ia, ib, ic)` | 一次完整电流环 |
-| `qfoc_base_iqd_set(foc, iq, id)` | 设置电流给定 |
-
-### 9.3 `qfoc`
-
-| 函数 | 说明 |
-|---|---|
-| `qfoc_init(foc, ctx, motor, ops, limits)` | 初始化 |
-| `qfoc_kinematics_update(foc, pos, vel)` | 更新外环反馈 |
-| `qfoc_pos_set / qfoc_vel_set / qfoc_iqd_set` | 设置各级给定 |
-| `qfoc_ploop_update / qfoc_vloop_update` | 位置环 / 速度环 |
-| `qfoc_iloop_update(foc, vdc, edeg, ia, ib, ic)` | 电流环（ISR） |
-| `qfoc_align(foc, vdc, edeg, vd)` | 转子对齐 |
-| `qfoc_error_clear(foc)` | 清除锁存错误 |
-
----
-
-## 10. 约定与注意事项
-
-### 10.1 单位与语义约定
-
-| 项 | 约定 |
-|---|---|
-| 浮点类型 | 全框架统一为 `fp_t`（当前为 `float`） |
-| 角度 | 电角度，单位为度（函数名含 `rad` 者除外） |
-| 占空比 | 归一化至 `[0, 1]` |
-| 电流、电压 | 标准 SI 单位（A、V） |
-| `idc` 符号 | 正值为电动，负值为回馈 |
-| NULL 语义 | `safety`、`vel_ctrl`、`pos_ctrl` 为 NULL 表示该功能不启用 |
-
-### 10.2 调用者职责
-
-以下内容不在框架范围内，需由用户实现：
-
-- 电流采样与标定（量程、极性、零漂）；
-- 电角度的计算与基准重置；
-- 各控制环的调用频率与顺序；
-- PID 参数的整定；
-- PWM 通道映射（在 `pwm_set` 内完成）。
-
-### 10.3 常见问题
-
-| 现象 | 原因 | 解决 |
+| 枚举 | 值 | 来源 |
 |---|---|---|
-| 电机不转且无报错 | `foc->error` 已置位，输出恒为零 | 检查 `foc->error`，排除故障后调用 `qfoc_error_clear()` |
-| PWM 输出异常或电机啸叫 | `vdc` 为 0 或负值，SVM 中出现除零产生 NaN | 保证 `vdc > 0`，掉电时提前停止输出 |
-| 速度环响应延迟一个周期 | `qfoc_iloop_update()` 早于 `qfoc_vloop_update()` 调用 | 调整调用顺序，参见 [6.3](#63-调用顺序) |
-| 保护间歇性触发 | 使用 `core.vq/vd` 而非本周期值反推 `idc` | 保持现有顺序，参见 [4.5](#45-qfoc_base_update-执行顺序) |
-| 多电机之间存在干扰 | PID 状态使用全局变量 | 通过 `ctx` 为每个实例保存独立状态 |
-| `qfoc_init()` 返回 -1 | `motor`、`ops`、`ops->pwm_set` 或 `ops->cur_ctrl` 为 NULL | 补齐必需项；该检查用于尽早暴露配置错误 |
-| 配置修改未生效 | 配置表非静态或已被释放 | `motor`、`ops`、`limits` 声明为 `static const`，生命周期需覆盖 `QFoc` |
-| 对齐后角度仍不正确 | `qfoc_align()` 不保存角度偏移 | 对齐完成后重置编码器或电角度基准 |
+| `QFOC_ERROR_NONE` | 0 | 正常 |
+| `QFOC_ERROR_OVER_IPH` | -1 | 内置保护，过流 |
+| `QFOC_ERROR_OVER_VDC` | -2 | 内置保护，过压 |
+| `QFOC_ERROR_OVER_THERMAL` | -3 | 内置保护，I²t |
+| `QFOC_ERROR_OVER_VEL` | -4 | 内置保护，超速 |
+| `QFOC_ERROR_OVER_POS` | -5 | 内置保护，超程 |
+| `QFOC_ERROR_PHASE` | -6 | 预留给用户 `safety` |
+| `QFOC_ERROR_PARAM` | -7 | 预留给参数或配置错误 |
+| `QFOC_ERROR_SAFETY` | -8 | 用户 `safety` 返回非 0 但没写码 |
 
-### 10.4 集成检查清单
+框架函数本身只返回 0 或 -1，具体故障看 `foc->states.error`。`QFOC_ERROR_PARAM` 目前框架不会主动写入，参数错误时函数直接返回 -1。
 
-- [ ] `pwm_set()` 已实现，占空比映射与定时器一致
-- [ ] 电流采样已标定（量程、极性、零漂）
-- [ ] `vdc` 采样有效，任何情况下均大于 0
-- [ ] `edeg` 已由机械位置正确换算，与极对数匹配
-- [ ] 调用频率满足：电流环 ≫ 速度环 ≫ 位置环
-- [ ] `qfoc_iloop_update()` 在所有外环之后调用
-- [ ] 启动前完成转子对齐并建立编码器基准
-- [ ] `motor`、`ops`、`limits` 声明为 `static const`
-- [ ] 监控逻辑检查并上报 `foc->error`
-- [ ] 故障恢复路径中调用 `qfoc_error_clear()`
+---
+
+## 6. 数学原理
+
+### 6.1 坐标系与电角度
+
+电流环里用到三个坐标系：
+
+| 坐标系 | 轴 | 特点 |
+|---|---|---|
+| $abc$ | 三相绕组轴，互差 $120^\circ$ | 实际采样量 |
+| $\alpha\beta$ | $\alpha$ 与 a 轴重合，$\beta$ 超前 $90^\circ$ | 两相静止 |
+| $dq$ | d 轴与转子磁链同向，q 轴超前 $90^\circ$ | 随转子旋转 |
+
+$\alpha\beta$ 到 $dq$ 的旋转角是电角度 $\theta_e$。机械角度乘极对数得到电角度：
+
+$$
+\theta_e = \theta_m \cdot p
+$$
+
+库只接收 $\theta_e$，不乘极对数。极对数配错，电流会跟着错误的角度转，表现为转矩小、电流大、容易过流。
+
+### 6.2 Clarke 变换
+
+三线制下 $i_a + i_b + i_c = 0$，取两相就够，第三个方程是冗余的。
+
+$$
+\begin{bmatrix} i_\alpha \\ i_\beta \end{bmatrix}
+= \frac{2}{3}
+\begin{bmatrix}
+1 & -\frac{1}{2} & -\frac{1}{2} \\[4pt]
+0 & \frac{\sqrt{3}}{2} & -\frac{\sqrt{3}}{2}
+\end{bmatrix}
+\begin{bmatrix} i_a \\ i_b \\ i_c \end{bmatrix}
+$$
+
+系数 $\frac{2}{3}$ 是幅值不变型：变换后 $\alpha\beta$ 矢量的模等于相电流峰值。另一种约定是功率不变型，系数 $\sqrt{2/3}$，矢量模是幅值不变型的 $\sqrt{3/2}$ 倍。
+
+框架全程用幅值不变型，有两处直接依赖这个约定：
+
+| 用途 | 表达式 | 位置 |
+|---|---|---|
+| 相电流峰值（过流保护） | $\sqrt{i_d^2 + i_q^2}$ | `qfoc` 内置保护 |
+| SVM 线性区上限 | $\frac{V_{dc}}{\sqrt{3}}$ | `qfoc_core` |
+
+改成功率不变型的话，这两处必须同时改，电流保护和 SVM 限幅都要按 $\sqrt{3/2}$ 重新换算。
+
+逆变换：
+
+$$
+i_a = i_\alpha,\qquad
+i_b = -\frac{1}{2}i_\alpha + \frac{\sqrt{3}}{2}i_\beta,\qquad
+i_c = -\frac{1}{2}i_\alpha - \frac{\sqrt{3}}{2}i_\beta
+$$
+
+### 6.3 Park 变换与 dq 电流
+
+Park 把静止坐标系投到转子上：
+
+$$
+i_d = i_\alpha\cos\theta_e + i_\beta\sin\theta_e,\qquad
+i_q = -i_\alpha\sin\theta_e + i_\beta\cos\theta_e
+$$
+
+若 $\alpha\beta$ 矢量的幅值为 $A$、角度为 $\varphi$，代入后：
+
+$$
+i_d = A\cos(\varphi - \theta_e),\qquad
+i_q = A\sin(\varphi - \theta_e)
+$$
+
+当 $\varphi = \theta_e$ 时 $i_d = A$、$i_q = 0$，矢量落在 d 轴上。这就是“定向”的含义：励磁分量和转矩分量分开。
+
+逆变换：
+
+$$
+i_\alpha = i_d\cos\theta_e - i_q\sin\theta_e,\qquad
+i_\beta = i_d\sin\theta_e + i_q\cos\theta_e
+$$
+
+对 PMSM，$i_d$ 是励磁分量，$i_q$ 是转矩分量。转矩方程：
+
+$$
+\tau = \frac{3}{2}p\left[\psi i_q + (L_d - L_q)i_d i_q\right]
+$$
+
+表贴式电机 $L_d \approx L_q$，第二项为 0：
+
+$$
+\tau = \frac{3}{2}p\psi i_q = K_t i_q
+$$
+
+所以通常令 $i_d^* = 0$，用全部电流产生转矩。内置式电机 $L_d < L_q$，磁阻转矩项可以利用，常见做法是给一个负的 $i_d^*$。
+
+dq 电压方程（以表贴式 $L_d = L_q = L_s$ 为例，$\omega_e = p\omega_m$）：
+
+$$
+v_d = R i_d + L_s\frac{\mathrm{d}i_d}{\mathrm{d}t} - \omega_e L_s i_q
+$$
+
+$$
+v_q = R i_q + L_s\frac{\mathrm{d}i_q}{\mathrm{d}t}
+      + \omega_e\left(L_s i_d + \psi\right)
+$$
+
+交叉项和反电动势是耦合项。库只负责把 $v_q/v_d$ 变成占空比；PI 怎么整定、要不要加解耦和反电动势前馈，都由 `cur_ctrl` 决定。低速可以只用 PI，高速或大电流时一般要加前馈，否则交叉耦合会让动态变差。
+
+$\theta_e$ 由调用者传入，库不从 `pos` 推。`pos` 可能指转子轴，也可能指输出轴，换算关系随应用不同。
+
+### 6.4 空间矢量调制
+
+三相桥上下管互补，共 8 种开关状态：6 个非零矢量、2 个零矢量。非零矢量方向固定，幅值都是 $\frac{2}{3}V_{dc}$：
+
+$$
+V_k = \frac{2}{3}V_{dc}\,e^{jk\pi/3},\qquad k = 0,\ldots,5
+$$
+
+一个开关周期 $T_s$ 内，目标矢量用相邻两个非零矢量和零矢量按时间平均合成：
+
+$$
+V_{ref}T_s = V_kT_k + V_{k+1}T_{k+1} + V_0T_0,
+\qquad T_k + T_{k+1} + T_0 = T_s
+$$
+
+设 $V_{ref}$ 的模为 $m$，在本扇区内偏离 $V_k$ 的角度为 $\theta \in [0^\circ, 60^\circ]$，解上面的方程：
+
+$$
+T_k = \frac{\sqrt{3}\,mT_s}{V_{dc}}\sin(60^\circ - \theta),\qquad
+T_{k+1} = \frac{\sqrt{3}\,mT_s}{V_{dc}}\sin\theta,\qquad
+T_0 = T_s - T_k - T_{k+1}
+$$
+
+六个矢量的端点连成正六边形，内切圆半径就是线性区上限：
+
+$$
+m_{\max} = \frac{2}{3}V_{dc}\cos 30^\circ = \frac{V_{dc}}{\sqrt{3}} \approx 0.577\,V_{dc}
+$$
+
+### 6.5 零序注入与限幅
+
+实现上不查扇区，也不做反正切，用最小-最大零序注入。逆 Clarke 得到的三相电压满足 $v_a + v_b + v_c = 0$，线电压只取决于相间差值，所以给三相同时加一个共模电压不会改变电机看到的电压。取
+
+$$
+v_0 = -\frac{v_{\max} + v_{\min}}{2}
+$$
+
+占空比变成
+
+$$
+d_x = \frac{v_x + v_0}{V_{dc}} + \frac{1}{2},\qquad x \in \{a,b,c\}
+$$
+
+此时 $d_{\max} + d_{\min} = 1$，两个极值关于 0.5 对称，和七段式 SVPWM 的平均占空比一致。两种写法在线性区输出相同。
+
+注入的 $v_0$ 只含 3 的倍数次谐波（triplen），不产生线电压畸变，只改变各相相对母线负端的电位。
+
+线性区上限也可以用占空比推。要求每个相电压不超过 $\frac{V_{dc}}{2}$。对幅值为 $A$ 的对称三相电压，$v_{\max} - v_{\min}$ 最大为 $\sqrt{3}A$，居中后极值是它的一半：
+
+$$
+\frac{\sqrt{3}A}{2} \le \frac{V_{dc}}{2}
+\quad\Longrightarrow\quad
+A \le \frac{V_{dc}}{\sqrt{3}}
+$$
+
+比正弦 PWM 的 $A \le \frac{V_{dc}}{2}$ 高 $2/\sqrt{3} \approx 1.155$，也就是 15.5%。这就是零序注入带来的电压利用率提升。
+
+实现上有三处取舍：
+
+- 限幅放在逆 Park 之前。Park 是纯旋转，不改变模长，在 $dq$ 里限幅和 $\alpha\beta$ 里等价，提前做可以省掉在 $\alpha\beta$ 里算模长和角度。
+- 限幅用圆，不用六边形。圆限幅简单，任意角度下最大输出一致；代价是六边形顶点方向约 15.5% 的瞬时电压余量用不到。那块属于过调制区，框架不支持。
+- $V_{dc} \le 0$ 直接输出零。三相占空比置 0，返回 -1，不会产生 NaN。`qfoc_core_update()` 仍会调用 `pwm_set()`，所以硬件看到的是 0 占空比，不是保持旧值。
+
+### 6.6 母线电流重构
+
+记 $d_x$ 为 SVM 本周期输出的归一化占空比（已限幅，库用它写 PWM），$i_x$ 为该相电流。母线负端为参考，桥臂平均电压是 $d_xV_{dc}$；星形中性点浮空，电压为三相平均：
+
+$$
+\bar d = \frac{1}{3}\sum_x d_x,\qquad V_n = V_{dc}\bar d
+$$
+
+相电压：
+
+$$
+v_x = V_{dc}\left(d_x - \bar d\right)
+$$
+
+输入功率等于三相功率之和：
+
+$$
+P = \sum_x v_x i_x
+  = V_{dc}\sum_x d_x i_x - V_{dc}\bar d\underbrace{\sum_x i_x}_{0}
+  = V_{dc}\sum_x d_x i_x
+$$
+
+因此
+
+$$
+i_{dc} = \frac{P}{V_{dc}} = \sum_x d_x i_x
+       = \sum_x \left(d_x - \frac{1}{2}\right) i_x
+$$
+
+最后一个等号用了 $\sum i_x = 0$。两种写法等价，代码里用后者，因为 $(d_x - 0.5)$ 就是相对 0.5 的偏差，物理意义清楚。
+
+几点说明：
+
+- $d_x$ 是限幅后的实际占空比，所以电压指令饱和时估算仍然成立。
+- 只用乘法和加法，不需要除法或开方。
+- 正值为电动，负值为回馈。判断阈值时取绝对值。
+- 前提是逆变器无损，未计入开关损耗和死区。
+
+### 6.7 三角函数与平方根
+
+不链接 libm。
+
+sin/cos 用一张 0–90° 的 91 点表，1° 分辨率，线性插值。先把角度归一到 $[0^\circ, 360^\circ)$，再折到 $[0^\circ, 90^\circ]$：
+
+$$
+\sin(180^\circ - x) = \sin x,\qquad
+\sin(x - 180^\circ) = -\sin x
+$$
+
+$\cos x$ 直接算 $\sin(x + 90^\circ)$。`qfoc_sincos()` 一次归一化同时算出 sin 和 cos，电流环用它避免算两遍。
+
+插值误差上界：
+
+$$
+\frac{h^2}{8}\max|f''|,\qquad h = \frac{\pi}{180}
+$$
+
+$\max|f''| = 1$，算下来约 $3.8\times10^{-5}$，对占空比分辨率可以忽略。
+
+SVM 限幅需要矢量模长，用快速平方根倒数：魔数 `0x5f3504f3` 求初值，两次牛顿迭代，相对误差约 $10^{-6}$。输入小于等于 0 时直接返回 0，避免除零和 NaN。
+
+`fmod` 也是自实现的：$x - \operatorname{trunc}(x/y)\cdot y$，和 C 的 `fmod` 一样保留被除数的符号。商超出 `int32_t` 范围时，float 已经没有小数位，截断是恒等操作，直接相减即可；$y = 0$ 时返回 $x$。它只用于角度归一化。
+
+所有数学函数默认接收度，不用弧度，减少调用点的换算。
+
+---
+
+## 7. API 参考
+
+### 7.1 `qfoc_core`
+
+| 函数 | 说明 |
+|---|---|
+| `qfoc_core_init(core, pwm_set)` | 初始化，保存 `pwm_set` |
+| `qfoc_core_update(core, vdc, edeg)` | 逆 Park + SVM + `pwm_set()`，输出 `core->vq/vd` |
+| `qfoc_core_vqd_set(core, vq, vd)` | 只保存电压指令，下一次 `update` 才输出 |
+| `qfoc_core_axis_align(core, vdc, edeg, vd)` | 对齐，强制 `vq = 0` |
+| `qfoc_svm(vdc, vq, vd, edeg, &va, &vb, &vc)` | 单独调用 SVM，内部算 sin/cos 和 `1/vdc` |
+| `qfoc_svm_sincos(vdc, inv_vdc, vq, vd, sin, cos, &va, &vb, &vc)` | 复用调用方已算好的 sin/cos 和 `1/vdc` |
+| `qfoc_clarke` / `qfoc_iclarke` | 三相 ↔ αβ |
+| `qfoc_park` / `qfoc_ipark` | αβ ↔ dq；dq 分量的顺序是 `(q, d)` |
+| `qfoc_sincos(edeg, &sin, &cos)` | 一次归一化同时算 sin/cos |
+| `qfoc_sin` / `qfoc_cos` | 查表 sin/cos，单位度 |
+| `qfoc_deg_norm` / `qfoc_rad_norm` | 角度归一化到 `[0, 360)` / `[0, 2π)` |
+| `qfoc_deg2rad` / `qfoc_rad2deg` | 度 ↔ 弧度 |
+| `qfoc_abs` / `qfoc_clamp` / `qfoc_fmod` | 绝对值、限幅、取余 |
+
+说明：
+
+- `qfoc_svm_sincos()` 的 `inv_vdc` 必须等于 `1.0f / vdc`，库不做校验。
+- Clarke/Park 等变换函数不做空指针检查；SVM 和 `qfoc_sincos` 会检查输出指针。
+- `qfoc_core_update()` 是独立使用 `qfoc_core` 时的入口。`qfoc_base` 为了复用 sin/cos，直接调 `qfoc_svm_sincos()`，不经过它。
+
+### 7.2 `qfoc_base`
+
+| 函数 | 说明 |
+|---|---|
+| `qfoc_base_init(foc, ctx, ops)` | 初始化，拷贝 `ops` |
+| `qfoc_base_update(foc, vdc, edeg, ia, ib, ic)` | 一次完整电流环 |
+| `qfoc_base_iqd_set(foc, iq_ref, id_ref)` | 设置电流给定 |
+
+`qfoc_base_init()` 要求 `ops`、`ops->pwm_set`、`ops->cur_ctrl` 都非空。
+
+### 7.3 `qfoc`
+
+| 函数 | 说明 |
+|---|---|
+| `qfoc_init(foc, ctx, ops, limits)` | 初始化，拷贝 `ops` 和 `limits`，`limits` 可为 NULL |
+| `qfoc_feedback_update(foc, pos, vel)` | 更新外环反馈 |
+| `qfoc_pos_set` / `qfoc_vel_set` / `qfoc_iqd_set` | 设置各级给定 |
+| `qfoc_ploop_update` / `qfoc_vloop_update` | 位置环 / 速度环 |
+| `qfoc_iloop_update(foc, vdc, edeg, ia, ib, ic)` | 电流环，放中断 |
+| `qfoc_axis_align(foc, vdc, edeg, vd)` | 转子对齐 |
+| `qfoc_error_clear(foc)` | 清除锁存错误和 I²t 窗口 |
+
+`qfoc_init()` 要求 `foc`、`ops`、`ops->pwm_set`、`ops->cur_ctrl` 非空。
+
+### 7.4 结构体
+
+| 结构体 | 主要成员 | 说明 |
+|---|---|---|
+| `QFocCore` | `vdc`、`edeg`、`vq`、`vd`、`pwm_set` | 独立使用 core 时的状态 |
+| `QFocBaseOps` | `pwm_set`、`cur_ctrl`、`lpf_iqd`、`safety` | `qfoc_base` 的回调表 |
+| `QFocBase` | `ops`、`core`、`states`、`ctx` | 电流环实例 |
+| `QFocBaseStates` | `vdc`、`ia/ib/ic`、`iq/id`、`idc`、`iq_ref/id_ref` | 电流环只读状态 |
+| `QFocOps` | `pwm_set`、`cur_ctrl`、`lpf_iqd`、`vel_ctrl`、`pos_ctrl`、`safety` | `qfoc` 的回调表 |
+| `QFocStates` | `pos`、`vel`、`pos_ref`、`vel_ref`、`cur_states`、`error` | 外环状态与锁存错误 |
+| `QFocLimits` | `iph_max`、`vdc_max`、`vel_max`、`pos_min/pos_max`、`i2t_window`、`i2t_max`、`safety_div` | 限值表，见 [5.1](#51-限值-qfoclimits) |
+| `QFoc` | `cur_loop`、`states`、`limits`、`ops`、`i2t_acc`、`i2t_cnt`、`safety_cnt` | 完整控制器 |
+| `QFocMotor` | `PP`、`GR`、`Jm`、`Kt`、`Ke`、`Ls`、`Rs`、`psi` | 给回调用的参数表，库不存储 |
+
+`QFocMotor` 只是类型定义，框架不读也不保存。通常把它放进 `ctx` 指向的实例结构体里，回调按需使用。
+
+### 7.5 返回值约定
+
+- 大多数函数返回 0 成功、-1 失败。
+- `qfoc_base_update()` 的返回值来自 SVM：`vdc <= 0` 时 -1，否则 0。`safety` 跳闸不改变返回值。
+- `qfoc_iloop_update()` 在进入时发现 `error` 已锁存则直接返回 -1；跳闸发生在本次调用内部时，本次可能返回 0，下一次开始返回 -1。
+- 外环在回调缺失或 `error` 锁存时返回 -1。
+- 具体故障码只写在 `foc->states.error`，函数返回值不带错误码。
+
+### 7.6 内存与生命周期
+
+- 无动态分配。实例、PID、采样缓冲区都由调用者分配。
+- `qfoc_init()` 拷贝 `ops` 和 `limits`，但不拷贝 `ctx` 指向的内容；`ctx` 必须活得比实例久。
+- 不要按值拷贝 `QFoc`。`QFocStates::cur_states` 指向实例内部的 `cur_loop.states`，拷贝后指针仍指向原对象。
+- 不要缓存回调里的 `states` 指针，只在本次调用内使用。
+- 重新 `qfoc_init()` 会清零状态、给定、I²t 和错误。
+
+---
+
+## 8. 默认行为与职责
+
+### 8.1 默认行为
+
+| 情况 | 结果 |
+|---|---|
+| `qfoc_init()` 之后 | `states.error = NONE`，所有状态和给定为 0，I²t 累加器清零 |
+| 还没调 `qfoc_iloop_update()` / `qfoc_axis_align()` | 框架不调用 `pwm_set()`，PWM 由硬件上电状态决定 |
+| `limits == NULL` | 内置限值全关，用户 `safety` 不受影响 |
+| `ops.safety == NULL` | 用内置保护；配了 `safety` 就完全替换内置检查 |
+| `vel_ctrl` / `pos_ctrl` 为 NULL | 对应的 `*_update()` 返回 -1，电流环不受影响 |
+| 故障锁存后 | 电流环返回 -1，不再刷新 PWM；外环不更新 |
+| `vdc <= 0` | SVM 把占空比置 0 并返回 -1，`pwm_set()` 仍会被调用 |
+| `qfoc_axis_align()` | 直接驱动 core，不走电流环和限值检查，只检查 `error` 和 `vdc > 0` |
+| 没调 `qfoc_feedback_update()` | `pos/vel` 保持 0；速度保护不会触发，位置保护是否触发取决于范围是否包含 0 |
+| 故障期间调 `qfoc_iqd_set()` | 给定会写入，但输出被封锁，清错误后生效 |
+
+### 8.2 调用者职责
+
+框架不管这些：
+
+- 电流采样和标定（量程、极性、零漂、第三相重构）；
+- 电角度计算和基准重置；
+- 各环的调用频率和顺序；
+- PID 参数整定、限幅、抗积分饱和；
+- iq/id 滤波器的参数和状态；
+- dq 解耦和反电动势前馈；
+- PWM 通道映射、死区、栅极驱动占空比上限。
+
+---
+
+## 9. 常见问题
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 电流采样噪声大，`iq/id` 抖动 | 没有滤波 | 配 `lpf_iqd`；注意它会延迟过流保护，阈值留裕量 |
+| 电机不转，也没有报错 | `error` 已置位，输出停在零电压 | 读 `foc->states.error`，排除故障后 `qfoc_error_clear()` |
+| PWM 异常或啸叫 | `vdc` 为 0 或负值，SVM 拒绝输出 | 保证 `vdc > 0`；掉电时先停输出 |
+| 速度环慢一个周期 | 电流环比速度环先调用 | 调整顺序，见 [4.3](#43-调用频率与顺序) |
+| 转矩小、电流大、易过流 | 极对数配错，`edeg` 与实际转子角度不符 | 检查 `edeg = mech_deg * PP` |
+| 高速时电流环振荡 | 只用了 PI，没有解耦和反电动势前馈 | 加前馈，或降低带宽 |
+| 电流阶跃退饱和很慢 | PID 输出限幅远大于 `Vdc/√3` | 限幅按母线电压设置，配合抗积分饱和 |
+| `idc` 和实测母线电流对不上 | 由占空比重构，未计入开关损耗和死区 | 正常误差，保护阈值留裕量 |
+| 多电机互相干扰 | PID 状态用了全局变量 | 用 `ctx` 给每个实例存独立状态 |
+| `qfoc_init()` 返回 -1 | `ops`、`pwm_set` 或 `cur_ctrl` 是 NULL | 补齐必需回调 |
+| 改了配置没生效 | `ops`/`limits` 在 init 时已拷贝 | 重新 init，或直接改 `foc.limits` 字段（注意关中断） |
+| 对齐后角度还是不对 | `qfoc_axis_align()` 不保存角度偏移 | 对齐后重置编码器或电角度基准 |
+| 对齐没反应 | `vd` 太小、`error` 已置位，或 `vdc <= 0` | 检查调用参数和返回值 |
+| 超速/超程保护不触发 | 没调 `qfoc_feedback_update()`，或单位不一致 | 每周期更新反馈，限值和反馈同单位 |
+| 清故障后立刻又跳闸 | 外部故障条件还在，或 I²t 窗口没清 | 排除故障；`qfoc_error_clear()` 会清窗口 |
+| 加了自己的 `safety` 后过压不保护 | 自定义回调完全替换了内置检查 | 在回调里补上需要的检查 |
 
 ---
 
 ## 文件结构
 
-```
+```text
 App/qfoc/
-├── QFOC.md          本文档
-├── qfoc_core.h/c    第一层：数学原语与 SVM
+├── QFOC.md          本文
+├── qfoc_core.h/c    第一层：数学原语、SVM 与 core 驱动
 ├── qfoc_base.h/c    第二层：最小电流环
-└── qfoc.h/c         第三层：完整框架
+└── qfoc.h/c         第三层：完整控制器
 ```

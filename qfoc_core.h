@@ -1,47 +1,20 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-06 00:08:56
- * Last Modified: 2026-09-11 23:29:18
+ * Last Modified: 2026-12-06 17:01:42
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
  *
- * @brief Core math primitives for FOC (Field-Oriented Control).
+ * @brief Stateless FOC math primitives and the QFocCore output driver.
  *
- * This header provides a compact, fixed-point/float friendly toolbox used by the
- * FOC control loop. It contains four groups of functionality:
+ * Provides the Clarke/Park transforms, space-vector modulation (SVM) and small
+ * math helpers; fp_t is float. QFocCore bundles the stateful part: inverse Park
+ * + SVM + the user pwm_set() callback.
  *
- * --- 1. Stateful core driver ---
- * QFocCore bundles the DC bus voltage, the electrical angle, the (d,q) voltage
- * command and the user supplied pwm_set() callback. After qfoc_core_init(), a
- * single qfoc_core_update() drives the whole output stage: the inverse Park
- * transform followed by qfoc_svm(). qfoc_core_vqd_set() updates the (d,q) voltage
- * command for the next update, while qfoc_core_axis_align() forces a pure d-axis
- * voltage (vq = 0) so the rotor can be pulled onto the d-axis during encoder
- * alignment. The transform and SVM primitives are also exposed individually, so
- * the user can build a custom control loop without the QFocCore wrapper.
- *
- * --- 2. Coordinate transforms ---
- * The standard three-phase to two-phase (and back) transforms used in FOC:
- *   - Clarke / inverse Clarke: (a,b,c) <-> (alpha,beta) in the stationary frame.
- *   - Park / inverse Park:     (alpha,beta) <-> (d,q) in the rotating frame,
- *                              where the rotation angle is the electrical angle.
- * The Clarke transform is amplitude-invariant (the alpha/beta magnitude equals
- * the phase magnitude, no 3/2 factor needed on the inverse).
- *
- * --- 3. Space-Vector Modulation (SVM) ---
- * qfoc_svm() converts a (d,q) voltage command into normalized three-phase duty
- * values in [0, 1] using a min-max (zero-sequence) injection, which extends the
- * usable linear range up to vbus/sqrt(3) compared with pure sinusoidal PWM. It is
- * the modulation stage of qfoc_core_update() and may also be called directly.
- *
- * --- 4. Small math helpers ---
- * Trigonometric (lookup-table based), angle normalization, clamp/abs/fmod and
- * degree<->radian conversions. These avoid pulling in the full libm and are
- * suitable for cycle-accurate control ISRs.
- *
- * @note All angles are expressed in degrees unless the function name says
- *       otherwise (e.g. qfoc_rad_norm takes radians).
+ * See QFOC.md for the Clarke convention, the SVM derivation and usage notes.
+ * All angles are electrical angles in degrees unless the function name says
+ * otherwise (e.g. qfoc_rad_norm takes radians).
  */
 
 #ifndef _QFOC_CORE_H_
@@ -57,41 +30,42 @@ extern "C" {
  */
 typedef float fp_t;
 
+/**
+ * @brief Set the normalized three-phase duty cycles.
+ * @note  User supplied. Typically maps the normalized values to the hardware PWM
+ *        compare registers. Shared by qfoc_core, qfoc_base and qfoc.
+ *
+ * @param va_norm  Normalized duty for phase A, range [0, 1].
+ * @param vb_norm  Normalized duty for phase B, range [0, 1].
+ * @param vc_norm  Normalized duty for phase C, range [0, 1].
+ */
+typedef void (*QFocPwmSetFn)(fp_t va_norm, fp_t vb_norm, fp_t vc_norm);
+
 typedef struct {
-    fp_t vdc;  ///< DC bus voltage, must be > 0.
-    fp_t edeg; ///< Electrical angle in degrees.
-    fp_t vq;   ///< q-axis voltage command.
-    fp_t vd;   ///< d-axis voltage command.
-    /**
-     * @brief Function pointer to set the normalized three-phase duty cycles.
-     * @note user need to implement this function and map the normalized
-             duty cycles to the hardware PWM channels in this function.
-     *
-     * @param va_norm  Normalized duty for phase A, range [0, 1].
-     * @param vb_norm  Normalized duty for phase B, range [0, 1].
-     * @param vc_norm  Normalized duty for phase C, range [0, 1].
-     */
-    void (*pwm_set)(fp_t va_norm, fp_t vb_norm, fp_t vc_norm);
+    fp_t vdc;             ///< DC bus voltage, must be > 0.
+    fp_t edeg;            ///< Electrical angle in degrees.
+    fp_t vq;              ///< q-axis voltage command.
+    fp_t vd;              ///< d-axis voltage command.
+    QFocPwmSetFn pwm_set; ///< Callback that writes the normalized three-phase duty cycles.
 } QFocCore;
 
 /**
  * @brief Initialize the FOC core.
  *
  * @param core  Pointer to the FOC core structure.
- * @param pwm_set Pointer to the function that sets the normalized three-phase duty cycles.
+ * @param pwm_set Callback that sets the normalized three-phase duty cycles.
  * @return      0 on success, -1 if core or pwm_set is NULL.
  */
-int qfoc_core_init(QFocCore *core, void (*pwm_set)(fp_t, fp_t, fp_t));
+int qfoc_core_init(QFocCore *core, QFocPwmSetFn pwm_set);
 
 /**
- * @brief Update the FOC core with new input values.
+ * @brief Apply the current (vq, vd) command through inverse Park, SVM and pwm_set().
  *
  * @param core  Pointer to the FOC core structure.
  * @param vdc   DC bus voltage, must be > 0.
  * @param edeg  Electrical angle in degrees.
- * @param vq    q-axis voltage command.
- * @param vd    d-axis voltage command.
- * @return 0 on success, -1 if core or pwm_set is NULL.
+ * @return 0 on success; -1 if core or pwm_set is NULL or vdc <= 0. In the latter
+ *         case the PWM output is still driven to zero.
  */
 int qfoc_core_update(QFocCore *core, fp_t vdc, fp_t edeg);
 
@@ -106,18 +80,17 @@ int qfoc_core_update(QFocCore *core, fp_t vdc, fp_t edeg);
 int qfoc_core_vqd_set(QFocCore *core, fp_t vq, fp_t vd);
 
 /**
- * @brief Align the rotor to the d-axis with a pure d-axis voltage vector.
+ * @brief Align the rotor to the d-axis with a pure d-axis voltage.
  *
- * Forces vq = 0 and modulates only the given vd, so the stator current vector is
- * driven along the d-axis. When the rotor settles, its magnetic axis coincides
- * with the applied vector, which lets the caller zero the encoder/electrical angle.
- * Typically called once at standstill before entering closed-loop operation.
+ * Forces vq = 0, applies vd and updates the core command. See QFOC.md for the
+ * alignment procedure.
  *
  * @param core  Pointer to the FOC core structure.
  * @param vdc   DC bus voltage, must be > 0.
  * @param edeg  Electrical angle in degrees.
  * @param vd    d-axis voltage command used for alignment.
- * @return 0 on success, -1 if core is NULL.
+ * @return 0 on success; -1 if core or pwm_set is NULL or vdc <= 0. In the latter
+ *         case the PWM output is still driven to zero.
  */
 int qfoc_core_axis_align(QFocCore *core, fp_t vdc, fp_t edeg, fp_t vd);
 
@@ -135,9 +108,31 @@ int qfoc_core_axis_align(QFocCore *core, fp_t vdc, fp_t edeg, fp_t vd);
  * @param va_norm  [out] Normalized duty for phase A, range [0, 1].
  * @param vb_norm  [out] Normalized duty for phase B, range [0, 1].
  * @param vc_norm  [out] Normalized duty for phase C, range [0, 1].
- * @return 0 on success, -1 if any output pointer is NULL.
+ * @return 0 on success; -1 if any output pointer is NULL or vdc <= 0. In the
+ *         latter case all three outputs are set to zero.
  */
 int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va_norm, fp_t *vb_norm, fp_t *vc_norm);
+
+/**
+ * @brief SVM with sin/cos and 1/vdc supplied by the caller.
+ *
+ * Use this when the same angle is already needed elsewhere in the cycle, so
+ * qfoc_sincos() and the reciprocal do not have to be evaluated twice.
+ *
+ * @param vdc       DC bus voltage, must be > 0.
+ * @param inv_vdc   1.0f / vdc.
+ * @param vq        q-axis voltage command.
+ * @param vd        d-axis voltage command.
+ * @param sin_edeg  sin(edeg).
+ * @param cos_edeg  cos(edeg).
+ * @param va_norm   [out] Normalized duty for phase A, range [0, 1].
+ * @param vb_norm   [out] Normalized duty for phase B, range [0, 1].
+ * @param vc_norm   [out] Normalized duty for phase C, range [0, 1].
+ * @return 0 on success; -1 if any output pointer is NULL or vdc <= 0.
+ */
+int qfoc_svm_sincos(fp_t vdc, fp_t inv_vdc, fp_t vq, fp_t vd,
+                    fp_t sin_edeg, fp_t cos_edeg,
+                    fp_t *va_norm, fp_t *vb_norm, fp_t *vc_norm);
 
 /**
  * @brief Clarke transform: three-phase (a,b,c) to stationary (alpha,beta).
@@ -214,6 +209,15 @@ fp_t qfoc_sin(fp_t deg);
  * @return cos(deg).
  */
 fp_t qfoc_cos(fp_t deg);
+
+/**
+ * @brief Compute sin and cos of an angle with one normalization.
+ *
+ * @param edeg      Angle in degrees.
+ * @param sin_edeg  [out] sin(edeg).
+ * @param cos_edeg  [out] cos(edeg).
+ */
+void qfoc_sincos(fp_t edeg, fp_t *sin_edeg, fp_t *cos_edeg);
 
 /**
  * @brief Absolute value of a floating-point number.

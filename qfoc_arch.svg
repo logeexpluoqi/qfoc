@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="394" viewBox="0 0 880 394" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+  <!-- 外框 -->
+  <rect x="140" y="8" width="730" height="378" fill="#ffffff" stroke="#9a9a9a" stroke-width="1"/>
+
+  <!-- 分层虚线 -->
+  <line x1="140" y1="86" x2="870" y2="86" stroke="#b5b5b5" stroke-width="1" stroke-dasharray="4 3"/>
+  <line x1="140" y1="186" x2="870" y2="186" stroke="#b5b5b5" stroke-width="1" stroke-dasharray="4 3"/>
+  <line x1="140" y1="286" x2="870" y2="286" stroke="#b5b5b5" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <!-- 左侧层名 -->
+  <text x="70" y="43" text-anchor="middle" font-size="13" fill="#1f1f1f">调用者</text>
+  <text x="70" y="60" text-anchor="middle" font-size="11" fill="#6b6b6b">应用层</text>
+  <text x="70" y="132" text-anchor="middle" font-size="13" fill="#1f1f1f">qfoc</text>
+  <text x="70" y="149" text-anchor="middle" font-size="11" fill="#6b6b6b">外环 · 限值 · 锁存</text>
+  <text x="70" y="232" text-anchor="middle" font-size="13" fill="#1f1f1f">qfoc_base</text>
+  <text x="70" y="249" text-anchor="middle" font-size="11" fill="#6b6b6b">一次电流环</text>
+  <text x="70" y="332" text-anchor="middle" font-size="13" fill="#1f1f1f">qfoc_core</text>
+  <text x="70" y="349" text-anchor="middle" font-size="11" fill="#6b6b6b">数学原语</text>
+
+  <!-- 调用者 -->
+  <rect x="152" y="24" width="227" height="46" fill="#e9eef4" stroke="#8e9aa8" stroke-width="1"/>
+  <text x="265.5" y="43" text-anchor="middle" font-size="13" fill="#1f1f1f">采样</text>
+  <text x="265.5" y="60" text-anchor="middle" font-size="11" fill="#6b6b6b">ia · ib · ic · vdc · edeg</text>
+
+  <rect x="391" y="24" width="227" height="46" fill="#e9eef4" stroke="#8e9aa8" stroke-width="1"/>
+  <text x="504.5" y="43" text-anchor="middle" font-size="13" fill="#1f1f1f">控制器</text>
+  <text x="504.5" y="60" text-anchor="middle" font-size="11" fill="#6b6b6b">cur_ctrl · vel_ctrl · pos_ctrl</text>
+
+  <rect x="630" y="24" width="227" height="46" fill="#e9eef4" stroke="#8e9aa8" stroke-width="1"/>
+  <text x="743.5" y="43" text-anchor="middle" font-size="13" fill="#1f1f1f">pwm_set()</text>
+  <text x="743.5" y="60" text-anchor="middle" font-size="11" fill="#6b6b6b">写三相占空比</text>
+
+  <!-- qfoc -->
+  <rect x="152" y="96" width="706" height="24" fill="#ffffff" stroke="#9a9a9a" stroke-width="1"/>
+  <text x="505" y="112" text-anchor="middle" font-size="12" fill="#1f1f1f">qfoc_iloop_update · qfoc_vloop_update · qfoc_ploop_update</text>
+
+  <rect x="152" y="128" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="265.5" y="147" text-anchor="middle" font-size="13" fill="#1f1f1f">外环调度</text>
+  <text x="265.5" y="164" text-anchor="middle" font-size="11" fill="#6b6b6b">位置环 → 速度环 → iq_ref</text>
+
+  <rect x="391" y="128" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="504.5" y="147" text-anchor="middle" font-size="13" fill="#1f1f1f">内置保护</text>
+  <text x="504.5" y="164" text-anchor="middle" font-size="11" fill="#6b6b6b">QFocLimits</text>
+
+  <rect x="630" y="128" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="743.5" y="147" text-anchor="middle" font-size="13" fill="#1f1f1f">error 锁存</text>
+  <text x="743.5" y="164" text-anchor="middle" font-size="11" fill="#6b6b6b">跳闸后封锁输出</text>
+
+  <!-- qfoc_base -->
+  <rect x="152" y="196" width="706" height="24" fill="#ffffff" stroke="#9a9a9a" stroke-width="1"/>
+  <text x="505" y="212" text-anchor="middle" font-size="12" fill="#1f1f1f">qfoc_base_update</text>
+
+  <rect x="152" y="228" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="265.5" y="247" text-anchor="middle" font-size="13" fill="#1f1f1f">电流环顺序</text>
+  <text x="265.5" y="264" text-anchor="middle" font-size="11" fill="#6b6b6b">Clarke + Park → cur_ctrl → SVM</text>
+
+  <rect x="391" y="228" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="504.5" y="247" text-anchor="middle" font-size="13" fill="#1f1f1f">idc 重构</text>
+  <text x="504.5" y="264" text-anchor="middle" font-size="11" fill="#6b6b6b">母线电流</text>
+
+  <rect x="630" y="228" width="227" height="46" fill="#f5ebe6" stroke="#a08c82" stroke-width="1"/>
+  <text x="743.5" y="247" text-anchor="middle" font-size="13" fill="#1f1f1f">safety</text>
+  <text x="743.5" y="264" text-anchor="middle" font-size="11" fill="#6b6b6b">可选回调</text>
+
+  <!-- qfoc_core -->
+  <rect x="152" y="296" width="706" height="24" fill="#ffffff" stroke="#9a9a9a" stroke-width="1"/>
+  <text x="505" y="312" text-anchor="middle" font-size="12" fill="#1f1f1f">qfoc_svm · qfoc_svm_sincos</text>
+
+  <rect x="152" y="328" width="227" height="46" fill="#e2ecdf" stroke="#8ea58a" stroke-width="1"/>
+  <text x="265.5" y="347" text-anchor="middle" font-size="13" fill="#1f1f1f">变换</text>
+  <text x="265.5" y="364" text-anchor="middle" font-size="11" fill="#6b6b6b">clarke · park · ipark</text>
+
+  <rect x="391" y="328" width="227" height="46" fill="#e2ecdf" stroke="#8ea58a" stroke-width="1"/>
+  <text x="504.5" y="347" text-anchor="middle" font-size="13" fill="#1f1f1f">调制</text>
+  <text x="504.5" y="364" text-anchor="middle" font-size="11" fill="#6b6b6b">svm · 限幅 · 零序注入</text>
+
+  <rect x="630" y="328" width="227" height="46" fill="#e2ecdf" stroke="#8ea58a" stroke-width="1"/>
+  <text x="743.5" y="347" text-anchor="middle" font-size="13" fill="#1f1f1f">数学函数</text>
+  <text x="743.5" y="364" text-anchor="middle" font-size="11" fill="#6b6b6b">sincos · 开方 · fmod</text>
+</svg>
