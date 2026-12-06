@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:33
- * Last Modified: 2026-12-06 17:02:11
+ * Last Modified: 2026-12-06 19:02:59
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -201,7 +201,7 @@ int qfoc_vel_set(QFoc *foc, fp_t vel)
     if(!foc) {
         return -1;
     }
-    foc->states.vel_ref = vel;
+    foc->states.vel_set = vel;
     return 0;
 }
 
@@ -210,7 +210,7 @@ int qfoc_pos_set(QFoc *foc, fp_t pos)
     if(!foc) {
         return -1;
     }
-    foc->states.pos_ref = pos;
+    foc->states.pos_set = pos;
     return 0;
 }
 
@@ -241,12 +241,12 @@ int qfoc_vloop_update(QFoc *foc)
     if(foc->ops.vel_ctrl(foc->cur_loop.ctx, &foc->states, &iq) != 0) {
         /* Fail safe: drop the torque reference instead of holding the last one
            produced by the failed controller. */
-        (void)qfoc_base_iqd_set(&foc->cur_loop, 0.0f, foc->cur_loop.states.id_ref);
+        (void)qfoc_base_iqd_set(&foc->cur_loop, 0.0f, foc->cur_loop.states.id_set);
         return -1;
     }
     /* Cascade: the velocity loop drives the q axis, the d-axis reference is
        left untouched (normally zero for a surface PMSM). */
-    return qfoc_base_iqd_set(&foc->cur_loop, iq, foc->cur_loop.states.id_ref);
+    return qfoc_base_iqd_set(&foc->cur_loop, iq, foc->cur_loop.states.id_set);
 }
 
 int qfoc_ploop_update(QFoc *foc)
@@ -261,10 +261,10 @@ int qfoc_ploop_update(QFoc *foc)
     if(foc->ops.pos_ctrl(foc->cur_loop.ctx, &foc->states, &vel_ref) != 0) {
         /* Fail safe: command zero velocity instead of holding the stale
            reference from the previously successful cycle. */
-        foc->states.vel_ref = 0.0f;
+        foc->states.vel_set = 0.0f;
         return -1;
     }
-    foc->states.vel_ref = vel_ref;
+    foc->states.vel_set = vel_ref;
     return 0;
 }
 

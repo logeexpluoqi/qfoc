@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-09 23:34:50
- * Last Modified: 2026-12-06 17:01:49
+ * Last Modified: 2026-12-06 19:03:12
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -38,8 +38,8 @@ typedef struct {
     fp_t id;  ///< Measured d-axis current (Clarke + Park of ia/ib/ic).
     fp_t idc; ///< Reconstructed DC-bus current (from the applied duties).
 
-    fp_t iq_ref; ///< q-axis current reference.
-    fp_t id_ref; ///< d-axis current reference.
+    fp_t iq_set; ///< q-axis current reference.
+    fp_t id_set; ///< d-axis current reference.
 } QFocBaseStates;
 
 /**

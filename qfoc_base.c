@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-09 23:34:41
- * Last Modified: 2026-12-06 17:01:54
+ * Last Modified: 2026-12-06 19:03:18
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -123,7 +123,7 @@ int qfoc_base_iqd_set(QFocBase *foc, fp_t iq_ref, fp_t id_ref)
     if(!foc) {
         return -1;
     }
-    foc->states.iq_ref = iq_ref;
-    foc->states.id_ref = id_ref;
+    foc->states.iq_set = iq_ref;
+    foc->states.id_set = id_ref;
     return 0;
 }

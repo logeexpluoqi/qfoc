@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:40
- * Last Modified: 2026-12-06 17:02:2
+ * Last Modified: 2026-12-06 19:02:46
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -97,8 +97,8 @@ typedef struct {
     fp_t pos; ///< Measured position (see @ref QFocMotor::GR for the reference frame).
     fp_t vel; ///< Measured velocity.
 
-    fp_t pos_ref; ///< Position reference, set by qfoc_pos_set().
-    fp_t vel_ref; ///< Velocity reference, set by qfoc_vel_set() or the position loop.
+    fp_t pos_set; ///< Position reference, set by qfoc_pos_set().
+    fp_t vel_set; ///< Velocity reference, set by qfoc_vel_set() or the position loop.
 
     const QFocBaseStates *cur_states; ///< Read-only current-loop state from qfoc_base_update().
     QFocError error;                  ///< Latched error, QFOC_ERROR_NONE when healthy.
@@ -108,7 +108,7 @@ typedef struct {
  * @brief Velocity loop controller: velocity error -> q-axis current reference.
  *
  * @param ctx     User context passed to qfoc_init().
- * @param states  Read-only outer-loop state (pos, vel, pos_ref, vel_ref, error).
+ * @param states  Read-only outer-loop state (pos, vel, pos_set, vel_set, error).
  * @param iq_ref [out] q-axis current reference.
  * @return 0 on success, non-zero on fault.
  */
@@ -118,7 +118,7 @@ typedef int (*QFocVelocityCtrlFn)(void *ctx, const QFocStates *states, fp_t *iq_
  * @brief Position loop controller: position error -> velocity reference.
  *
  * @param ctx     User context passed to qfoc_init().
- * @param states  Read-only outer-loop state (pos, vel, pos_ref, vel_ref, error).
+ * @param states  Read-only outer-loop state (pos, vel, pos_set, vel_set, error).
  * @param vel_ref [out] Velocity reference fed to the velocity loop.
  * @return 0 on success, non-zero on fault.
  */
@@ -194,7 +194,7 @@ int qfoc_iqd_set(QFoc *foc, fp_t iq_ref, fp_t id_ref);
  * @brief Set the position reference.
  *
  * @param foc  Pointer to the QFoc instance.
- * @param pos  Position reference, stored in QFocStates::pos_ref.
+ * @param pos  Position reference, stored in QFocStates::pos_set.
  * @return 0 on success, -1 if foc is NULL.
  */
 int qfoc_pos_set(QFoc *foc, fp_t pos);
@@ -203,7 +203,7 @@ int qfoc_pos_set(QFoc *foc, fp_t pos);
  * @brief Set the velocity reference.
  *
  * @param foc  Pointer to the QFoc instance.
- * @param vel  Velocity reference, stored in QFocStates::vel_ref.
+ * @param vel  Velocity reference, stored in QFocStates::vel_set.
  * @return 0 on success, -1 if foc is NULL.
  */
 int qfoc_vel_set(QFoc *foc, fp_t vel);

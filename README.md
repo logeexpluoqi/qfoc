@@ -146,8 +146,8 @@ static int owner_cur_ctrl(void *ctx, const QFocBaseStates *s, fp_t *vq, fp_t *vd
     Axis *a = ctx;
 
     /* iq/id 已由框架算好，回调里只做控制 */
-    *vq = pid_calc(&a->pid_q, s->iq_ref - s->iq);
-    *vd = pid_calc(&a->pid_d, s->id_ref - s->id);
+    *vq = pid_calc(&a->pid_q, s->iq_set - s->iq);
+    *vd = pid_calc(&a->pid_d, s->id_set - s->id);
     return 0;
 }
 
@@ -304,7 +304,7 @@ static int owner_lpf_iqd(fp_t iq, fp_t id, fp_t *iq_f, fp_t *id_f)
 | `ia/ib/ic` | 三相实测电流 | 立即 |
 | `iq/id` | Clarke + Park 后的 d/q 电流；配了 `lpf_iqd` 时是滤波值 | 立即 |
 | `idc` | 由占空比和相电流重构的母线电流 | 控制器里读到的是上一周期 |
-| `iq_ref/id_ref` | d/q 电流给定 | 调用 `qfoc_base_iqd_set()` 或外环之后 |
+| `iq_set/id_set` | d/q 电流给定 | 调用 `qfoc_base_iqd_set()` 或外环之后 |
 
 `QFocStates::cur_states` 指向这份状态，所以外环回调里读 `states->cur_states->iq` 就能拿到电流环数据。
 
@@ -344,9 +344,9 @@ static int owner_lpf_iqd(fp_t iq, fp_t id, fp_t *iq_f, fp_t *id_f)
 
 ```mermaid
 flowchart LR
-    POSREF["pos_ref"] --> POSCTRL["pos_ctrl"]
-    POSCTRL -->|"vel_ref"| VELCTRL["vel_ctrl"]
-    VELCTRL -->|"iq_ref"| CURCTRL["cur_ctrl"]
+    POSSET["pos_set"] --> POSCTRL["pos_ctrl"]
+    POSCTRL -->|"vel_set"| VELCTRL["vel_ctrl"]
+    VELCTRL -->|"iq_set"| CURCTRL["cur_ctrl"]
     CURCTRL -->|"vq, vd"| CORE["qfoc_core"]
     POS["pos"] --> POSCTRL
     VEL["vel"] --> VELCTRL
@@ -359,7 +359,7 @@ $$
 \tau = K_t i_q
 $$
 
-所以速度环的输出可以直接当 `iq_ref`。位置环输出 `vel_ref`，速度环再输出 `iq_ref`。速度环只写 `iq_ref`，不动 `id_ref`；需要弱磁时用 `qfoc_iqd_set()` 单独设置 `id_ref`。
+所以速度环的输出可以直接当 `iq_set`。位置环输出 `vel_set`，速度环再输出 `iq_set`。速度环只写 `iq_set`，不动 `id_set`；需要弱磁时用 `qfoc_iqd_set()` 单独设置 `id_set`。
 
 三层可以从内到外逐层加：
 
@@ -367,17 +367,17 @@ $$
 |---|---|
 | 转矩 | `qfoc_iqd_set()` + `qfoc_iloop_update()` |
 | 调速 | 加 `qfoc_vloop_update()` |
-| 定位 | 再加 `qfoc_ploop_update()`，位置环写 `vel_ref`，仍由速度环产生 `iq_ref` |
+| 定位 | 再加 `qfoc_ploop_update()`，位置环写 `vel_set`，仍由速度环产生 `iq_set` |
 
-转矩模式和速度环不要同时用：速度环每周期会覆盖 `iq_ref`。同理，配了 `pos_ctrl` 之后位置环每周期覆盖 `vel_ref`，`qfoc_vel_set()` 就不再起作用。
+转矩模式和速度环不要同时用：速度环每周期会覆盖 `iq_set`。同理，配了 `pos_ctrl` 之后位置环每周期覆盖 `vel_set`，`qfoc_vel_set()` 就不再起作用。
 
 ### 4.2 外环状态 `QFocStates`
 
 | 字段 | 含义 |
 |---|---|
 | `pos` / `vel` | 实测位置 / 速度，由 `qfoc_feedback_update()` 写入 |
-| `pos_ref` | 位置给定，`qfoc_pos_set()` |
-| `vel_ref` | 速度给定，`qfoc_vel_set()` 或位置环输出 |
+| `pos_set` | 位置给定，`qfoc_pos_set()` |
+| `vel_set` | 速度给定，`qfoc_vel_set()` 或位置环输出 |
 | `cur_states` | 只读的电流环状态 |
 | `error` | 锁存故障码，`QFOC_ERROR_NONE` 为正常 |
 
@@ -395,9 +395,9 @@ $$
 ```c
 /* 正确 */
 qfoc_feedback_update(&foc, pos, vel);
-qfoc_ploop_update(&foc);        /* 写 vel_ref */
-qfoc_vloop_update(&foc);        /* 写 iq_ref */
-qfoc_iloop_update(&foc, ...);   /* 消费 iq_ref */
+qfoc_ploop_update(&foc);        /* 写 vel_set */
+qfoc_vloop_update(&foc);        /* 写 iq_set */
+qfoc_iloop_update(&foc, ...);   /* 消费 iq_set */
 ```
 
 ```c
@@ -406,7 +406,7 @@ qfoc_iloop_update(&foc, ...);
 qfoc_vloop_update(&foc);
 ```
 
-电流环在中断、外环在任务时，抢占关系自动满足顺序。此时外环写 `iq_ref` 要保证 float 写入是原子的，或者用临界区。
+电流环在中断、外环在任务时，抢占关系自动满足顺序。此时外环写 `iq_set` 要保证 float 写入是原子的，或者用临界区。
 
 ### 4.4 回调异常
 
@@ -414,8 +414,8 @@ qfoc_vloop_update(&foc);
 |---|---|
 | `cur_ctrl` | `error` 非零时不调用；`qfoc_iloop_update()` 返回 -1，PWM 停在跳闸周期写入的零矢量 |
 | `safety` | 为 NULL 时用内置保护；返回非 0 时锁存跳闸 |
-| `vel_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_vloop_update()` 返回 -1；返回非 0 时把 `iq_ref` 清零并返回 -1，`id_ref` 保持不变 |
-| `pos_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_ploop_update()` 返回 -1；返回非 0 时把 `vel_ref` 清零并返回 -1 |
+| `vel_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_vloop_update()` 返回 -1；返回非 0 时把 `iq_set` 清零并返回 -1，`id_set` 保持不变 |
+| `pos_ctrl` | `error` 非零时不更新；为 NULL 时 `qfoc_ploop_update()` 返回 -1；返回非 0 时把 `vel_set` 清零并返回 -1 |
 
 外环控制器返回非 0 时，框架不会沿用上一周期的旧给定，避免故障后继续加速。
 
@@ -871,9 +871,9 @@ SVM 限幅需要矢量模长，用快速平方根倒数：魔数 `0x5f3504f3` �
 | `QFocCore` | `vdc`、`edeg`、`vq`、`vd`、`pwm_set` | 独立使用 core 时的状态 |
 | `QFocBaseOps` | `pwm_set`、`cur_ctrl`、`lpf_iqd`、`safety` | `qfoc_base` 的回调表 |
 | `QFocBase` | `ops`、`core`、`states`、`ctx` | 电流环实例 |
-| `QFocBaseStates` | `vdc`、`ia/ib/ic`、`iq/id`、`idc`、`iq_ref/id_ref` | 电流环只读状态 |
+| `QFocBaseStates` | `vdc`、`ia/ib/ic`、`iq/id`、`idc`、`iq_set/id_set` | 电流环只读状态 |
 | `QFocOps` | `pwm_set`、`cur_ctrl`、`lpf_iqd`、`vel_ctrl`、`pos_ctrl`、`safety` | `qfoc` 的回调表 |
-| `QFocStates` | `pos`、`vel`、`pos_ref`、`vel_ref`、`cur_states`、`error` | 外环状态与锁存错误 |
+| `QFocStates` | `pos`、`vel`、`pos_set`、`vel_set`、`cur_states`、`error` | 外环状态与锁存错误 |
 | `QFocLimits` | `iph_max`、`vdc_max`、`vel_max`、`pos_min/pos_max`、`i2t_window`、`i2t_max`、`safety_div` | 限值表，见 [5.1](#51-限值-qfoclimits) |
 | `QFoc` | `cur_loop`、`states`、`limits`、`ops`、`i2t_acc`、`i2t_cnt`、`safety_cnt` | 完整控制器 |
 | `QFocMotor` | `PP`、`GR`、`Jm`、`Kt`、`Ke`、`Ls`、`Rs`、`psi` | 给回调用的参数表，库不存储 |
