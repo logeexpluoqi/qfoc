@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:33
- * Last Modified: 2026-12-06 19:02:59
+ * Last Modified: 2026-12-26 20:39:30
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -35,13 +35,15 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
 {
     const QFocLimits *lim = &foc->limits;
 
-    fp_t i2 = s->iq * s->iq + s->id * s->id;
+    fp_t i2 = s->iq_raw * s->iq_raw + s->id_raw * s->id_raw;
 
-    /* Fast electrical checks every cycle: a bus over-voltage or a phase
-       over-current must trip as fast as the current loop runs. First match
-       wins, so the reported error has the highest priority. */
+    /* Fast electrical checks every cycle: a bus voltage out of range or a
+       phase over-current must trip as fast as the current loop runs. First
+       match wins, so the reported error has the highest priority. */
     if(lim->vdc_max > 0.0f && s->vdc > lim->vdc_max) {
         foc->states.error = QFOC_ERROR_OVER_VDC;
+    } else if(lim->vdc_low > 0.0f && s->vdc < lim->vdc_low) {
+        foc->states.error = QFOC_ERROR_VDC_LOW;
     } else if(lim->iph_max > 0.0f && i2 > lim->iph_max * lim->iph_max) {
         /* For the amplitude-invariant Clarke transform the d/q current vector
            magnitude equals the peak phase current. Compare squares to avoid a
@@ -75,8 +77,9 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
         }
 
         if(lim->i2t_max > 0.0f && lim->i2t_window > 0 && foc->i2t_cnt >= lim->i2t_window) {
-            if(foc->states.error == QFOC_ERROR_NONE && foc->i2t_acc / (fp_t)foc->i2t_cnt > lim->i2t_max) {
-                foc->states.error = QFOC_ERROR_OVER_THERMAL;
+            if(foc->states.error == QFOC_ERROR_NONE &&
+               foc->i2t_acc > lim->i2t_max * (fp_t)foc->i2t_cnt) {
+                foc->states.error = QFOC_ERROR_OVER_THERM;
             }
             foc->i2t_acc = 0.0f;
             foc->i2t_cnt = 0;
@@ -93,46 +96,45 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
 /* directly, so that the framework can gate the output on the latched error and */
 /* substitute the built-in safety interlock.                                    */
 /*                                                                              */
-/* The context is unified: the user context is stored once in QFocBase::ctx and */
-/* is delivered unchanged to every callback, at every layer. The dispatchers    */
-/* only need the enclosing QFoc, which they recover from the state snapshot     */
-/* instead of from the context.                                                 */
+/* The embedded QFocBase is initialized with the owning QFoc pointer as its ctx */
+/* so every dispatcher recovers the controller directly. The user context lives */
+/* in QFoc::ctx and is forwarded unchanged to every user callback.              */
 /* ============================================================================ */
-
-/**
- * @brief Recover the enclosing QFoc from a current-loop state snapshot.
- *
- * QFocBase is embedded by value in QFoc, so QFoc::cur_loop.states sits at a fixed
- * offset from the start of the QFoc object and the address of the snapshot is
- * enough to locate its owner.
- */
-static inline QFoc *qfoc_from_states_(const QFocBaseStates *states)
-{
-    return (QFoc *)((uintptr_t)states - offsetof(QFoc, cur_loop.states));
-}
 
 static int iloop_ctrl_dispatch_(void *ctx, const QFocBaseStates *states, fp_t *vq, fp_t *vd)
 {
-    QFoc *foc = qfoc_from_states_(states);
+    QFoc *foc = ctx;
 
     /* Output is only produced while no error is latched. Returning non-zero
        makes qfoc_base hold (vq, vd) at zero. */
     if(foc->states.error != QFOC_ERROR_NONE) {
         return -1;
     }
-    return foc->ops.cur_ctrl(ctx, states, vq, vd);
+    int ret = foc->ops.cur_ctrl(foc->ctx, states, vq, vd);
+    if(foc->states.error != QFOC_ERROR_NONE) {
+        return -1;
+    }
+    return ret;
+}
+
+static int iloop_lpf_iqd_dispatch_(void *ctx, fp_t iq_in, fp_t id_in, fp_t *iq_out, fp_t *id_out)
+{
+    QFoc *foc = ctx;
+    return foc->ops.lpf_iqd(foc->ctx, iq_in, id_in, iq_out, id_out);
 }
 
 static int iloop_safety_dispatch_(void *ctx, const QFocBaseStates *states)
 {
-    QFoc *foc = qfoc_from_states_(states);
+    QFoc *foc = ctx;
 
     /* A latched trip stays latched, even if the condition has cleared. */
     if(foc->states.error != QFOC_ERROR_NONE) {
         return -1;
     }
     if(foc->ops.safety) {
-        if(foc->ops.safety(ctx, states) != 0) {
+        int ret = foc->ops.safety(foc->ctx, states);
+        /* Treat either a non-zero return or a written error code as a trip. */
+        if(ret != 0 || foc->states.error != QFOC_ERROR_NONE) {
             /* Latch the trip so it is not cleared implicitly on the next cycle.
                A specific code set by the callback is preserved. */
             if(foc->states.error == QFOC_ERROR_NONE) {
@@ -150,6 +152,7 @@ int qfoc_init(QFoc *foc, void *ctx, const QFocOps *ops, const QFocLimits *limits
     if(!foc || !ops || !ops->pwm_set || !ops->cur_ctrl) {
         return -1;
     }
+    foc->ctx = ctx;
     foc->ops = *ops;
     foc->limits = limits ? *limits : (QFocLimits){ 0 };
     foc->states = (QFocStates){ 0 };
@@ -157,6 +160,7 @@ int qfoc_init(QFoc *foc, void *ctx, const QFocOps *ops, const QFocLimits *limits
     foc->i2t_acc = 0.0f;
     foc->i2t_cnt = 0;
     foc->safety_cnt = 0;
+    foc->output_off = 0;
 
     /* The dispatcher table replaces the user callbacks in the embedded
        QFocBase so the framework can gate the output on the latched error and
@@ -165,13 +169,13 @@ int qfoc_init(QFoc *foc, void *ctx, const QFocOps *ops, const QFocLimits *limits
     const QFocBaseOps base_ops = {
         .pwm_set = ops->pwm_set,
         .cur_ctrl = iloop_ctrl_dispatch_,
-        .lpf_iqd = ops->lpf_iqd,
+        .lpf_iqd = ops->lpf_iqd ? iloop_lpf_iqd_dispatch_ : NULL,
         .safety = iloop_safety_dispatch_,
     };
 
-    /* The user context is stored once, in QFocBase::ctx, and reaches every
-       callback of every layer through it. */
-    if(qfoc_base_init(&foc->cur_loop, ctx, &base_ops) != 0) {
+    /* QFocBase::ctx carries the owner pointer so dispatchers need no layout
+       assumptions; user callbacks receive QFoc::ctx instead. */
+    if(qfoc_base_init(&foc->cur_loop, foc, &base_ops) != 0) {
         return -1;
     }
 
@@ -222,9 +226,25 @@ int qfoc_iloop_update(QFoc *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t ic)
     /* Report a gated loop the same way the outer loops do, so callers can
        detect that no output was produced. */
     if(foc->states.error != QFOC_ERROR_NONE) {
+        /* A fault may be latched from a task (for example an external driver
+           fault), so do not rely on the trip path having written the zero
+           vector. Write it once here, then stop refreshing the PWM. */
+        if(!foc->output_off) {
+            foc->ops.pwm_set(0.5f, 0.5f, 0.5f);
+            foc->output_off = 1;
+        }
         return -1;
     }
-    return qfoc_base_update(&foc->cur_loop, vdc, edeg, ia, ib, ic);
+    foc->output_off = 0;
+    int ret = qfoc_base_update(&foc->cur_loop, vdc, edeg, ia, ib, ic);
+    if(foc->states.error != QFOC_ERROR_NONE) {
+        /* The error may have been latched by cur_ctrl/safety without forcing a
+           zero vector yet; make the safe output explicit for this cycle. */
+        foc->ops.pwm_set(0.5f, 0.5f, 0.5f);
+        foc->output_off = 1;
+        return -1;
+    }
+    return ret;
 }
 
 int qfoc_vloop_update(QFoc *foc)
@@ -238,7 +258,7 @@ int qfoc_vloop_update(QFoc *foc)
         return -1;
     }
     fp_t iq = 0.0f;
-    if(foc->ops.vel_ctrl(foc->cur_loop.ctx, &foc->states, &iq) != 0) {
+    if(foc->ops.vel_ctrl(foc->ctx, &foc->states, &iq) != 0) {
         /* Fail safe: drop the torque reference instead of holding the last one
            produced by the failed controller. */
         (void)qfoc_base_iqd_set(&foc->cur_loop, 0.0f, foc->cur_loop.states.id_set);
@@ -258,7 +278,7 @@ int qfoc_ploop_update(QFoc *foc)
         return -1;
     }
     fp_t vel_ref = 0.0f;
-    if(foc->ops.pos_ctrl(foc->cur_loop.ctx, &foc->states, &vel_ref) != 0) {
+    if(foc->ops.pos_ctrl(foc->ctx, &foc->states, &vel_ref) != 0) {
         /* Fail safe: command zero velocity instead of holding the stale
            reference from the previously successful cycle. */
         foc->states.vel_set = 0.0f;
@@ -278,9 +298,7 @@ int qfoc_axis_align(QFoc *foc, fp_t vdc, fp_t edeg, fp_t vd)
     if(foc->states.error != QFOC_ERROR_NONE) {
         return -1;
     }
-    if(vdc <= 0.0f) {
-        return -1;
-    }
+    /* qfoc_core_axis_align() writes zero duties and returns -1 when vdc <= 0. */
     return qfoc_core_axis_align(&foc->cur_loop.core, vdc, edeg, vd);
 }
 
@@ -295,5 +313,6 @@ int qfoc_error_clear(QFoc *foc)
     foc->i2t_acc = 0.0f;
     foc->i2t_cnt = 0;
     foc->safety_cnt = 0;
+    foc->output_off = 0;
     return 0;
 }

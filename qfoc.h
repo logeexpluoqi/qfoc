@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:40
- * Last Modified: 2026-12-06 19:02:46
+ * Last Modified: 2026-12-26 20:39:24
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -59,6 +59,7 @@ typedef struct {
 typedef struct {
     fp_t iph_max; ///< Maximum peak phase current, unit: A, <= 0 means no limit.
     fp_t vdc_max; ///< Maximum DC bus voltage, unit: V, <= 0 means no limit.
+    fp_t vdc_low; ///< Minimum DC bus voltage, unit: V, <= 0 means no limit.
     fp_t vel_max; ///< Maximum velocity, <= 0 means no limit.
     fp_t pos_min; ///< Lower position bound; the range is disabled when pos_min >= pos_max.
     fp_t pos_max; ///< Upper position bound.
@@ -76,15 +77,16 @@ typedef struct {
  * @brief Framework error codes, stored in QFocStates::error.
  */
 typedef enum {
-    QFOC_ERROR_NONE = 0,          ///< No error.
-    QFOC_ERROR_OVER_IPH = -1,     ///< Peak phase current exceeded.
-    QFOC_ERROR_OVER_VDC = -2,     ///< Over voltage (DC bus).
-    QFOC_ERROR_OVER_THERMAL = -3, ///< Over thermal I²t.
-    QFOC_ERROR_OVER_VEL = -4,     ///< Velocity limit exceeded.
-    QFOC_ERROR_OVER_POS = -5,     ///< Position limit exceeded.
-    QFOC_ERROR_PHASE = -6,        ///< Phase / commutation fault.
-    QFOC_ERROR_PARAM = -7,        ///< Invalid parameter or NULL configuration.
-    QFOC_ERROR_SAFETY = -8,       ///< User safety callback reported a fault.
+    QFOC_ERROR_NONE = 0,        ///< No error.
+    QFOC_ERROR_OVER_IPH = -1,   ///< Peak phase current exceeded.
+    QFOC_ERROR_OVER_VDC = -2,   ///< Over voltage (DC bus).
+    QFOC_ERROR_OVER_THERM = -3, ///< Over thermal I²t.
+    QFOC_ERROR_OVER_VEL = -4,   ///< Velocity limit exceeded.
+    QFOC_ERROR_OVER_POS = -5,   ///< Position limit exceeded.
+    QFOC_ERROR_PHASE = -6,      ///< Phase / commutation fault.
+    QFOC_ERROR_PARAM = -7,      ///< Invalid parameter or NULL configuration.
+    QFOC_ERROR_SAFETY = -8,     ///< User safety callback reported a fault.
+    QFOC_ERROR_VDC_LOW = -9,    ///< Under voltage (DC bus).
 } QFocError;
 
 /**
@@ -150,10 +152,12 @@ typedef struct {
     QFocStates states; ///< Outer-loop state, references and latched error.
     QFocLimits limits; ///< Safety limits (copied by qfoc_init()).
     QFocOps ops;       ///< User callbacks (copied by qfoc_init()).
+    void *ctx;         ///< User context passed to qfoc_init(), forwarded to callbacks.
 
-    fp_t i2t_acc;       ///< Thermal accumulator: sum of I² over the current window.
-    size_t i2t_cnt; ///< Thermal accumulator: samples in the current window.
+    fp_t i2t_acc;        ///< Thermal accumulator: sum of I² over the current window.
+    size_t i2t_cnt;      ///< Thermal accumulator: samples in the current window.
     uint16_t safety_cnt; ///< Divider counter for the built-in slow checks.
+    uint8_t output_off;  ///< Non-zero after the zero vector was written on a latched error.
 } QFoc;
 
 /**
@@ -217,7 +221,10 @@ int qfoc_vel_set(QFoc *foc, fp_t vel);
  * @param ia    Measured phase A current.
  * @param ib    Measured phase B current.
  * @param ic    Measured phase C current.
- * @return 0 on success, -1 if foc is NULL or the current loop fails.
+ * @return 0 on success, -1 if foc is NULL, the current loop fails or an error
+ *         is latched (including a trip detected during this call). When an
+ *         error is latched the zero vector is written once if it has not been
+ *         written yet.
  */
 int qfoc_iloop_update(QFoc *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t ic);
 
@@ -249,12 +256,16 @@ int qfoc_ploop_update(QFoc *foc);
  * @param vdc  DC bus voltage, must be > 0.
  * @param edeg Electrical angle in degrees.
  * @param vd   d-axis voltage used for alignment.
- * @return 0 on success, -1 on invalid arguments or latched error.
+ * @return 0 on success, -1 on invalid arguments or latched error. When
+ *         vdc <= 0 the PWM outputs are driven to zero and -1 is returned.
  */
 int qfoc_axis_align(QFoc *foc, fp_t vdc, fp_t edeg, fp_t vd);
 
 /**
  * @brief Clear the latched error and re-enable the output stage.
+ *
+ * Also resets the I²t window, the slow-check divider and the output-off flag,
+ * so the next qfoc_iloop_update() writes normal PWM again.
  *
  * @param foc  Pointer to the QFoc instance.
  * @return 0 on success, -1 if foc is NULL.

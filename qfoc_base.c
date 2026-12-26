@@ -1,19 +1,13 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-09 23:34:41
- * Last Modified: 2026-12-06 19:03:18
+ * Last Modified: 2026-12-26 20:39:17
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
  */
 
 #include "qfoc_base.h"
-
-/* Amplitude-invariant Clarke coefficients, identical to the ones in qfoc_core.c.
-   The current loop inlines the transform so it does not pay a cross-file call
-   when LTO is off; keep both copies in sync. */
-static const fp_t CLARKE_2_BY_3_ = 0.666666666666667f;     /* 2 / 3       */
-static const fp_t CLARKE_SQRT3_BY_2_ = 0.866025403784439f; /* sqrt(3) / 2 */
 
 int qfoc_base_init(QFocBase *foc, void *ctx, const QFocBaseOps *ops)
 {
@@ -46,18 +40,18 @@ int qfoc_base_update(QFocBase *foc, fp_t vdc, fp_t edeg, fp_t ia, fp_t ib, fp_t 
     /* One sin/cos evaluation serves both Park here and the SVM below. */
     qfoc_sincos(edeg, &sin_edeg, &cos_edeg);
 
-    /* Same as qfoc_clarke(), expanded here to keep the hot path call-free. */
-    ialpha = (ia - 0.5f * (ib + ic)) * CLARKE_2_BY_3_;
-    ibeta = CLARKE_SQRT3_BY_2_ * (ib - ic) * CLARKE_2_BY_3_;
+    qfoc_clarke(ia, ib, ic, &ialpha, &ibeta);
+    qfoc_park(ialpha, ibeta, sin_edeg, cos_edeg, &iq, &id);
 
-    iq = ibeta * cos_edeg - ialpha * sin_edeg;
-    id = ialpha * cos_edeg + ibeta * sin_edeg;
-
-    /* Optional feedback filter. If it reports a failure, keep the unfiltered
-       values instead of stalling the current loop. */
+    /* Keep the unfiltered readings for protection, then optionally low-pass
+       filter the values handed to the current controller. If the filter
+       reports a failure, keep the unfiltered values instead of stalling the
+       current loop. */
+    foc->states.iq_raw = iq;
+    foc->states.id_raw = id;
     if(foc->ops.lpf_iqd) {
-        fp_t iq_out, id_out;
-        if(foc->ops.lpf_iqd(iq, id, &iq_out, &id_out) == 0) {
+        fp_t iq_out = iq, id_out = id;
+        if(foc->ops.lpf_iqd(foc->ctx, iq, id, &iq_out, &id_out) == 0) {
             iq = iq_out;
             id = id_out;
         }

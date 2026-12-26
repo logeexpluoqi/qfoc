@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-09 23:34:50
- * Last Modified: 2026-12-06 19:03:12
+ * Last Modified: 2026-12-26 20:39:7
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -34,8 +34,10 @@ typedef struct {
     fp_t ia;  ///< Measured phase A current.
     fp_t ib;  ///< Measured phase B current.
     fp_t ic;  ///< Measured phase C current.
-    fp_t iq;  ///< Measured q-axis current (Clarke + Park of ia/ib/ic).
-    fp_t id;  ///< Measured d-axis current (Clarke + Park of ia/ib/ic).
+    fp_t iq;  ///< q-axis current (Clarke + Park); filtered when lpf_iqd is set.
+    fp_t id;  ///< d-axis current (Clarke + Park); filtered when lpf_iqd is set.
+    fp_t iq_raw; ///< Unfiltered q-axis current, used by protection.
+    fp_t id_raw; ///< Unfiltered d-axis current, used by protection.
     fp_t idc; ///< Reconstructed DC-bus current (from the applied duties).
 
     fp_t iq_set; ///< q-axis current reference.
@@ -58,15 +60,18 @@ typedef int (*QFocCurrentCtrlFn)(void *ctx, const QFocBaseStates *states, fp_t *
  *
  * Called once per current-loop cycle, after Clarke/Park and before the current
  * controller. NULL disables filtering. Return 0 to use the filtered values;
- * a non-zero return keeps the unfiltered values.
+ * a non-zero return keeps the unfiltered values. Only the values exposed as
+ * QFocBaseStates::iq/id are filtered; iq_raw/id_raw stay unfiltered for
+ * protection.
  *
+ * @param ctx         User-supplied context pointer.
  * @param iq_in       Measured q-axis current.
  * @param id_in       Measured d-axis current.
  * @param iq_out      [out] Filtered q-axis current.
  * @param id_out      [out] Filtered d-axis current.
  * @return 0 on success; non-zero to keep the unfiltered values.
  */
-typedef int (*QFocLpfIqdFn)(fp_t iq_in, fp_t id_in, fp_t *iq_out, fp_t *id_out);
+typedef int (*QFocLpfIqdFn)(void *ctx, fp_t iq_in, fp_t id_in, fp_t *iq_out, fp_t *id_out);
 
 /**
  * @brief Optional safety interlock callback (non-zero trips).

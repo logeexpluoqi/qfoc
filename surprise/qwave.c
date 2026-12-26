@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2025-12-23 16:08:59
- * Last Modified: 2026-12-06 17:06:53
+ * Last Modified: 2026-12-26 21:44:8
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -53,7 +53,12 @@ static inline fp_t fmodf_(fp_t x, fp_t y)
 
 static fp_t sin_(fp_t deg)
 {
-    deg = fmodf_(deg, 360.0f);
+    if(deg >= 360.0f || deg < 0.0f) {
+        deg = fmodf_(deg, 360.0f);
+        if(deg < 0.0f) {
+            deg += 360.0f;
+        }
+    }
 
     int sign = 1;
     // Use the periodic symmetry of sin
@@ -99,12 +104,12 @@ static inline fp_t gen_tri_(QWaveCore *core)
 
 static inline fp_t gen_saw_(QWaveCore *core)
 {
-    return core->t * core->frq;
+    return 2.0f * (core->t * core->frq) - 1.0f;
 }
 
 static inline fp_t gen_antsaw_(QWaveCore *core)
 {
-    return -(core->t * core->frq);
+    return 1.0f - 2.0f * (core->t * core->frq);
 }
 
 static inline fp_t gen_sqr_(QWaveCore *core)
@@ -126,7 +131,7 @@ static inline fp_t gen_noise_(QWaveCore *core)
 
 int qwave_init(QWaveCore *core, QWaveType type, fp_t fs, fp_t frq, fp_t bias, uint32_t seed)
 {
-    if(!core || fs <= 0 || frq <= 0 || type < QWAVE_TYPE_SINE || type > QWAVE_TYPE_SQUARE) {
+    if(!core || fs <= 0 || frq <= 0 || (unsigned)type > (unsigned)QWAVE_TYPE_SQUARE) {
         return -1;
     }
 
@@ -148,7 +153,7 @@ int qwave_init(QWaveCore *core, QWaveType type, fp_t fs, fp_t frq, fp_t bias, ui
 
 int qwave_signal_set(QWaveCore *core, QWaveType type)
 {
-    if(!core || type < QWAVE_TYPE_SINE || type > QWAVE_TYPE_SQUARE) {
+    if(!core || (unsigned)type > (unsigned)QWAVE_TYPE_SQUARE) {
         return -1;
     }
     core->type = type;
@@ -187,7 +192,12 @@ fp_t qwave_output(QWaveCore *core)
     core->output = qwave_out_(core) * core->amp + core->bias;
 
     core->t += core->ts;
-    core->t = fmodf_(core->t, core->period);
+    if(core->t >= core->period) {
+        core->t -= core->period;
+        if(core->t >= core->period) {
+            core->t = fmodf_(core->t, core->period);
+        }
+    }
     return core->output;
 }
 
@@ -215,11 +225,12 @@ int qwave_frq_set(QWaveCore *core, fp_t frq)
     if(!core || frq <= 0) {
         return -1;
     }
+    /* preserve the normalized phase when the period changes */
+    fp_t phase = fmodf_(core->t * core->frq, 1.0f);
     core->frq = frq;
     core->period = 1.0f / frq;
     core->half_period = core->period * 0.5f;
-    /* wrap the phase into the new period to avoid a one-sample phase jump */
-    core->t = fmodf_(core->t, core->period);
+    core->t = phase * core->period;
     return 0;
 }
 

@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-06 00:08:56
- * Last Modified: 2026-12-06 17:01:42
+ * Last Modified: 2026-12-26 20:38:54
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -120,7 +120,7 @@ int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va_norm, fp_t *vb_norm
  * qfoc_sincos() and the reciprocal do not have to be evaluated twice.
  *
  * @param vdc       DC bus voltage, must be > 0.
- * @param inv_vdc   1.0f / vdc.
+ * @param inv_vdc   1.0f / vdc, must be > 0.
  * @param vq        q-axis voltage command.
  * @param vd        d-axis voltage command.
  * @param sin_edeg  sin(edeg).
@@ -128,11 +128,33 @@ int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va_norm, fp_t *vb_norm
  * @param va_norm   [out] Normalized duty for phase A, range [0, 1].
  * @param vb_norm   [out] Normalized duty for phase B, range [0, 1].
  * @param vc_norm   [out] Normalized duty for phase C, range [0, 1].
- * @return 0 on success; -1 if any output pointer is NULL or vdc <= 0.
+ * @return 0 on success; -1 if any output pointer is NULL or vdc/inv_vdc <= 0.
+ *         In the latter case all three outputs are set to zero.
  */
 int qfoc_svm_sincos(fp_t vdc, fp_t inv_vdc, fp_t vq, fp_t vd,
                     fp_t sin_edeg, fp_t cos_edeg,
                     fp_t *va_norm, fp_t *vb_norm, fp_t *vc_norm);
+
+/**
+ * @brief Compute sin and cos of an angle with one normalization.
+ *
+ * @param edeg      Angle in degrees.
+ * @param sin_edeg  [out] sin(edeg).
+ * @param cos_edeg  [out] cos(edeg).
+ */
+void qfoc_sincos(fp_t edeg, fp_t *sin_edeg, fp_t *cos_edeg);
+
+/* ========================================================================== */
+/* Inline transforms shared by qfoc_core.c and qfoc_base.c                    */
+/*                                                                            */
+/* The coefficients are macros so every translation unit gets compile-time    */
+/* literals without duplicating .rodata, and the transforms are static inline */
+/* so the ISR path pays no cross-unit call.                                   */
+/* ========================================================================== */
+
+#define QFOC_ONE_BY_SQRT3 0.577350269189626f /* 1 / sqrt(3) */
+#define QFOC_TWO_BY_3 0.666666666666667f     /* 2 / 3       */
+#define QFOC_SQRT3_BY_2 0.866025403784439f   /* sqrt(3) / 2 */
 
 /**
  * @brief Clarke transform: three-phase (a,b,c) to stationary (alpha,beta).
@@ -143,7 +165,11 @@ int qfoc_svm_sincos(fp_t vdc, fp_t inv_vdc, fp_t vq, fp_t vd,
  * @param alpha  [out] Alpha-axis component.
  * @param beta   [out] Beta-axis component.
  */
-void qfoc_clarke(fp_t a, fp_t b, fp_t c, fp_t *alpha, fp_t *beta);
+static inline void qfoc_clarke(fp_t a, fp_t b, fp_t c, fp_t *alpha, fp_t *beta)
+{
+    *alpha = (a - 0.5f * (b + c)) * QFOC_TWO_BY_3;
+    *beta = QFOC_SQRT3_BY_2 * (b - c) * QFOC_TWO_BY_3;
+}
 
 /**
  * @brief Inverse Clarke transform: stationary (alpha,beta) to three-phase (a,b,c).
@@ -154,29 +180,50 @@ void qfoc_clarke(fp_t a, fp_t b, fp_t c, fp_t *alpha, fp_t *beta);
  * @param b      [out] Phase B value.
  * @param c      [out] Phase C value.
  */
-void qfoc_iclarke(fp_t alpha, fp_t beta, fp_t *a, fp_t *b, fp_t *c);
+static inline void qfoc_iclarke(fp_t alpha, fp_t beta, fp_t *a, fp_t *b, fp_t *c)
+{
+    *a = alpha;
+    *b = -0.5f * alpha + QFOC_SQRT3_BY_2 * beta;
+    *c = -0.5f * alpha - QFOC_SQRT3_BY_2 * beta;
+}
 
 /**
  * @brief Park transform: stationary (alpha,beta) to rotating (q,d).
  *
- * @param alpha  Alpha-axis component.
- * @param beta   Beta-axis component.
- * @param edeg   Electrical angle in degrees.
- * @param q      [out] q-axis component.
- * @param d      [out] d-axis component.
+ * Takes sin/cos supplied by the caller so a control cycle that already called
+ * qfoc_sincos() does not evaluate the angle a second time.
+ *
+ * @param alpha     Alpha-axis component.
+ * @param beta      Beta-axis component.
+ * @param sin_edeg  sin(edeg).
+ * @param cos_edeg  cos(edeg).
+ * @param q         [out] q-axis component.
+ * @param d         [out] d-axis component.
  */
-void qfoc_park(fp_t alpha, fp_t beta, fp_t edeg, fp_t *q, fp_t *d);
+static inline void qfoc_park(fp_t alpha, fp_t beta, fp_t sin_edeg, fp_t cos_edeg, fp_t *q, fp_t *d)
+{
+    *q = beta * cos_edeg - alpha * sin_edeg;
+    *d = alpha * cos_edeg + beta * sin_edeg;
+}
 
 /**
  * @brief Inverse Park transform: rotating (q,d) to stationary (alpha,beta).
  *
- * @param q      q-axis component.
- * @param d      d-axis component.
- * @param edeg   Electrical angle in degrees.
- * @param alpha  [out] Alpha-axis component.
- * @param beta   [out] Beta-axis component.
+ * Takes sin/cos supplied by the caller so a control cycle that already called
+ * qfoc_sincos() does not evaluate the angle a second time.
+ *
+ * @param q         q-axis component.
+ * @param d         d-axis component.
+ * @param sin_edeg  sin(edeg).
+ * @param cos_edeg  cos(edeg).
+ * @param alpha     [out] Alpha-axis component.
+ * @param beta      [out] Beta-axis component.
  */
-void qfoc_ipark(fp_t q, fp_t d, fp_t edeg, fp_t *alpha, fp_t *beta);
+static inline void qfoc_ipark(fp_t q, fp_t d, fp_t sin_edeg, fp_t cos_edeg, fp_t *alpha, fp_t *beta)
+{
+    *alpha = d * cos_edeg - q * sin_edeg;
+    *beta = d * sin_edeg + q * cos_edeg;
+}
 
 /**
  * @brief Normalize an angle in degrees into the range [0, 360).
@@ -209,15 +256,6 @@ fp_t qfoc_sin(fp_t deg);
  * @return cos(deg).
  */
 fp_t qfoc_cos(fp_t deg);
-
-/**
- * @brief Compute sin and cos of an angle with one normalization.
- *
- * @param edeg      Angle in degrees.
- * @param sin_edeg  [out] sin(edeg).
- * @param cos_edeg  [out] cos(edeg).
- */
-void qfoc_sincos(fp_t edeg, fp_t *sin_edeg, fp_t *cos_edeg);
 
 /**
  * @brief Absolute value of a floating-point number.
