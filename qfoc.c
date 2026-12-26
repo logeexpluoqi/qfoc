@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:33
- * Last Modified: 2026-12-26 20:39:30
+ * Last Modified: 2026-12-26 23:47:32
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -41,14 +41,14 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
        phase over-current must trip as fast as the current loop runs. First
        match wins, so the reported error has the highest priority. */
     if(lim->vdc_max > 0.0f && s->vdc > lim->vdc_max) {
-        foc->states.error = QFOC_ERROR_OVER_VDC;
+        foc->states.error = QFOC_ERROR_VDC_OVP;
     } else if(lim->vdc_low > 0.0f && s->vdc < lim->vdc_low) {
-        foc->states.error = QFOC_ERROR_VDC_LOW;
+        foc->states.error = QFOC_ERROR_VDC_UVP;
     } else if(lim->iph_max > 0.0f && i2 > lim->iph_max * lim->iph_max) {
         /* For the amplitude-invariant Clarke transform the d/q current vector
            magnitude equals the peak phase current. Compare squares to avoid a
            square root in the ISR. */
-        foc->states.error = QFOC_ERROR_OVER_IPH;
+        foc->states.error = QFOC_ERROR_IPH_OCP;
     }
 
     /* Keep the thermal window in real time: accumulate every cycle, only
@@ -58,9 +58,9 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
         foc->i2t_cnt++;
     }
 
-    /* Mechanical and thermal evaluation every safety_div cycles. A zero
+    /* Mechanical and thermal evaluation every check_div cycles. A zero
        divider means every cycle, preserving the old behavior. */
-    uint16_t div = lim->safety_div > 0 ? lim->safety_div : 1;
+    uint16_t div = lim->check_div > 0 ? lim->check_div : 1;
     if(++foc->safety_cnt >= div) {
         foc->safety_cnt = 0;
 
@@ -77,8 +77,7 @@ static int qfoc_safety_default_(QFoc *foc, const QFocBaseStates *s)
         }
 
         if(lim->i2t_max > 0.0f && lim->i2t_window > 0 && foc->i2t_cnt >= lim->i2t_window) {
-            if(foc->states.error == QFOC_ERROR_NONE &&
-               foc->i2t_acc > lim->i2t_max * (fp_t)foc->i2t_cnt) {
+            if(foc->states.error == QFOC_ERROR_NONE && foc->i2t_acc > lim->i2t_max * (fp_t)foc->i2t_cnt) {
                 foc->states.error = QFOC_ERROR_OVER_THERM;
             }
             foc->i2t_acc = 0.0f;
@@ -156,7 +155,7 @@ int qfoc_init(QFoc *foc, void *ctx, const QFocOps *ops, const QFocLimits *limits
     foc->ops = *ops;
     foc->limits = limits ? *limits : (QFocLimits){ 0 };
     foc->states = (QFocStates){ 0 };
-    foc->states.cur_states = &foc->cur_loop.states;
+    foc->states.elec = &foc->cur_loop.states;
     foc->i2t_acc = 0.0f;
     foc->i2t_cnt = 0;
     foc->safety_cnt = 0;

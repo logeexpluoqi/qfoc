@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-06 00:08:56
- * Last Modified: 2026-12-26 20:38:54
+ * Last Modified: 2026-12-26 23:47:10
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -42,11 +42,11 @@ typedef float fp_t;
 typedef void (*QFocPwmSetFn)(fp_t va_norm, fp_t vb_norm, fp_t vc_norm);
 
 typedef struct {
-    fp_t vdc;             ///< DC bus voltage, must be > 0.
-    fp_t edeg;            ///< Electrical angle in degrees.
-    fp_t vq;              ///< q-axis voltage command.
-    fp_t vd;              ///< d-axis voltage command.
-    QFocPwmSetFn pwm_set; ///< Callback that writes the normalized three-phase duty cycles.
+    fp_t vdc;             // DC bus voltage, must be > 0.
+    fp_t edeg;            // Electrical angle in degrees.
+    fp_t vq;              // q-axis voltage command.
+    fp_t vd;              // d-axis voltage command.
+    QFocPwmSetFn pwm_set; // Callback that writes the normalized three-phase duty cycles.
 } QFocCore;
 
 /**
@@ -131,9 +131,15 @@ int qfoc_svm(fp_t vdc, fp_t vq, fp_t vd, fp_t edeg, fp_t *va_norm, fp_t *vb_norm
  * @return 0 on success; -1 if any output pointer is NULL or vdc/inv_vdc <= 0.
  *         In the latter case all three outputs are set to zero.
  */
-int qfoc_svm_sincos(fp_t vdc, fp_t inv_vdc, fp_t vq, fp_t vd,
-                    fp_t sin_edeg, fp_t cos_edeg,
-                    fp_t *va_norm, fp_t *vb_norm, fp_t *vc_norm);
+int qfoc_svm_sincos(fp_t vdc,
+                    fp_t inv_vdc,
+                    fp_t vq,
+                    fp_t vd,
+                    fp_t sin_edeg,
+                    fp_t cos_edeg,
+                    fp_t *va_norm,
+                    fp_t *vb_norm,
+                    fp_t *vc_norm);
 
 /**
  * @brief Compute sin and cos of an angle with one normalization.
@@ -153,8 +159,8 @@ void qfoc_sincos(fp_t edeg, fp_t *sin_edeg, fp_t *cos_edeg);
 /* ========================================================================== */
 
 #define QFOC_ONE_BY_SQRT3 0.577350269189626f /* 1 / sqrt(3) */
-#define QFOC_TWO_BY_3 0.666666666666667f     /* 2 / 3       */
-#define QFOC_SQRT3_BY_2 0.866025403784439f   /* sqrt(3) / 2 */
+#define QFOC_TWO_BY_3     0.666666666666667f /* 2 / 3       */
+#define QFOC_SQRT3_BY_2   0.866025403784439f /* sqrt(3) / 2 */
 
 /**
  * @brief Clarke transform: three-phase (a,b,c) to stationary (alpha,beta).

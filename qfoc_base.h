@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-09 23:34:50
- * Last Modified: 2026-12-26 20:39:7
+ * Last Modified: 2026-12-26 23:47:21
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -30,18 +30,18 @@ extern "C" {
  * @brief Read-only snapshot of the current-loop state.
  */
 typedef struct {
-    fp_t vdc; ///< DC bus voltage of the current cycle.
-    fp_t ia;  ///< Measured phase A current.
-    fp_t ib;  ///< Measured phase B current.
-    fp_t ic;  ///< Measured phase C current.
-    fp_t iq;  ///< q-axis current (Clarke + Park); filtered when lpf_iqd is set.
-    fp_t id;  ///< d-axis current (Clarke + Park); filtered when lpf_iqd is set.
-    fp_t iq_raw; ///< Unfiltered q-axis current, used by protection.
-    fp_t id_raw; ///< Unfiltered d-axis current, used by protection.
-    fp_t idc; ///< Reconstructed DC-bus current (from the applied duties).
+    fp_t vdc;    // DC bus voltage of the current cycle.
+    fp_t ia;     // Measured phase A current.
+    fp_t ib;     // Measured phase B current.
+    fp_t ic;     // Measured phase C current.
+    fp_t iq;     // q-axis current (Clarke + Park); filtered when lpf_iqd is set.
+    fp_t id;     // d-axis current (Clarke + Park); filtered when lpf_iqd is set.
+    fp_t iq_raw; // Unfiltered q-axis current, used by protection.
+    fp_t id_raw; // Unfiltered d-axis current, used by protection.
+    fp_t idc;    // Reconstructed DC-bus current (from the applied duties).
 
-    fp_t iq_set; ///< q-axis current reference.
-    fp_t id_set; ///< d-axis current reference.
+    fp_t iq_set; // q-axis current reference.
+    fp_t id_set; // d-axis current reference.
 } QFocBaseStates;
 
 /**
@@ -83,17 +83,17 @@ typedef int (*QFocLpfIqdFn)(void *ctx, fp_t iq_in, fp_t id_in, fp_t *iq_out, fp_
 typedef int (*QFocSafetyFn)(void *ctx, const QFocBaseStates *states);
 
 typedef struct {
-    QFocPwmSetFn pwm_set;       ///< Callback that writes the normalized three-phase duty cycles.
-    QFocCurrentCtrlFn cur_ctrl; ///< Current controller callback (required).
-    QFocLpfIqdFn lpf_iqd;       ///< Optional iq/id low-pass filter (may be NULL).
-    QFocSafetyFn safety;        ///< Safety interlock callback (optional, may be NULL).
+    QFocPwmSetFn pwm_set;       // Callback that writes the normalized three-phase duty cycles.
+    QFocCurrentCtrlFn cur_ctrl; // Current controller callback (required).
+    QFocLpfIqdFn lpf_iqd;       // Optional iq/id low-pass filter (may be NULL).
+    QFocSafetyFn safety;        // Safety interlock callback (optional, may be NULL).
 } QFocBaseOps;
 
 typedef struct {
-    QFocBaseOps ops;       ///< User callbacks (copied by qfoc_base_init()).
-    QFocCore core;         ///< Underlying FOC core: inverse Park, SVM and PWM output.
-    QFocBaseStates states; ///< Current-loop state.
-    void *ctx;             ///< User-supplied context pointer.
+    QFocBaseOps ops;       // User callbacks (copied by qfoc_base_init()).
+    QFocCore core;         // Underlying FOC core: inverse Park, SVM and PWM output.
+    QFocBaseStates states; // Current-loop state.
+    void *ctx;             // User-supplied context pointer.
 } QFocBase;
 
 /**

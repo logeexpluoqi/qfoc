@@ -166,8 +166,8 @@ static const QFocLimits limits = {
 void app_init(void)
 {
     /* 28 V 母线，线性区上限 Vdc/sqrt(3) 约 16 V */
-    pid_init(&g_axis.pid_q, 1.0f, 0.05f, 0.0f, 16.0f);
-    pid_init(&g_axis.pid_d, 1.0f, 0.05f, 0.0f, 16.0f);
+    pid_init(&g_axis.pid_q, 1.0f, 0.05f, 0.0f, 1.0f, 16.0f);
+    pid_init(&g_axis.pid_d, 1.0f, 0.05f, 0.0f, 1.0f, 16.0f);
     qfoc_init(&g_axis.foc, &g_axis, &ops, &limits);
 
     pwm1_start();
@@ -308,7 +308,7 @@ static int owner_lpf_iqd(void *ctx, fp_t iq, fp_t id, fp_t *iq_f, fp_t *id_f)
 | `idc` | 由占空比和相电流重构的母线电流 | 控制器里读到的是上一周期 |
 | `iq_set/id_set` | d/q 电流给定 | 调用 `qfoc_base_iqd_set()` 或外环之后 |
 
-`QFocStates::cur_states` 指向这份状态，所以外环回调里读 `states->cur_states->iq` 就能拿到电流环数据。
+`QFocStates::elec` 指向这份状态，所以外环回调里读 `states->elec->iq` 就能拿到电流环数据。
 
 ### 3.3 母线电流的时序
 
@@ -380,7 +380,7 @@ $$
 | `pos` / `vel` | 实测位置 / 速度，由 `qfoc_feedback_update()` 写入 |
 | `pos_set` | 位置给定，`qfoc_pos_set()` |
 | `vel_set` | 速度给定，`qfoc_vel_set()` 或位置环输出 |
-| `cur_states` | 只读的电流环状态 |
+| `elec` | 只读的电流环状态 |
 | `error` | 锁存故障码，`QFOC_ERROR_NONE` 为正常 |
 
 ### 4.3 调用频率与顺序
@@ -436,7 +436,7 @@ qfoc_vloop_update(&foc);
 | `pos_min` / `pos_max` | 位置范围 | `pos_min >= pos_max` |
 | `i2t_window` | 热积累窗口，单位：控制周期数 | `0` |
 | `i2t_max` | 窗口内平均 I² 上限，A² | `<= 0` |
-| `safety_div` | 慢检查分频：`vdc`/`iph` 每周期查，`vel`/`pos`/I²t 判断每 N 次查 | 无（`0` 或 `1` 表示不分频，每周期执行） |
+| `check_div` | 慢检查分频：`vdc`/`iph` 每周期查，`vel`/`pos`/I²t 判断每 N 次查 | 无（`0` 或 `1` 表示不分频，每周期执行） |
 
 用 designated initializer 时，没写的字段一定是 0。0 表示关闭检查，不是“安全默认值”。只填两个字段时，其余保护是不生效的。
 
@@ -446,20 +446,20 @@ qfoc_vloop_update(&foc);
 
 | 频率 | 检查 | 错误码 |
 |---|---|---|
-| 每周期 | `vdc > vdc_max` | `QFOC_ERROR_OVER_VDC` |
-| 每周期 | `vdc < vdc_low` | `QFOC_ERROR_VDC_LOW` |
-| 每周期 | `iq_raw² + id_raw² > iph_max²` | `QFOC_ERROR_OVER_IPH` |
-| 每 `safety_div` 次 | `abs(vel) > vel_max` | `QFOC_ERROR_OVER_VEL` |
-| 每 `safety_div` 次 | `pos` 超出 `[pos_min, pos_max]` | `QFOC_ERROR_OVER_POS` |
-| 每 `safety_div` 次评估 | 窗口平均 `iq_raw² + id_raw² > i2t_max` | `QFOC_ERROR_OVER_THERM` |
+| 每周期 | `vdc > vdc_max` | `QFOC_ERROR_VDC_OVP` |
+| 每周期 | `vdc < vdc_low` | `QFOC_ERROR_VDC_UVP` |
+| 每周期 | `iq_raw² + id_raw² > iph_max²` | `QFOC_ERROR_IPH_OCP` |
+| 每 `check_div` 次 | `abs(vel) > vel_max` | `QFOC_ERROR_OVER_VEL` |
+| 每 `check_div` 次 | `pos` 超出 `[pos_min, pos_max]` | `QFOC_ERROR_OVER_POS` |
+| 每 `check_div` 次评估 | 窗口平均 `iq_raw² + id_raw² > i2t_max` | `QFOC_ERROR_OVER_THERM` |
 
 同一周期首个命中的错误码生效，后面的不覆盖。过压、欠压优先于过流，机械量和热保护排在后面。
 
-过压、欠压、过流必须和电流环同频；速度、位置、热时间常数大，按分频查可以省 ISR 时间。I²t 的累加仍然每周期进行，`safety_div` 只推迟判断时刻，但窗口长度会向上取整到 `safety_div` 的整数倍，见 [5.3](#53-热积累-i2t)。
+过压、欠压、过流必须和电流环同频；速度、位置、热时间常数大，按分频查可以省 ISR 时间。I²t 的累加仍然每周期进行，`check_div` 只推迟判断时刻，但窗口长度会向上取整到 `check_div` 的整数倍，见 [5.3](#53-热积累-i2t)。
 
 过流比较平方值，不在 ISR 里开方。保护看的是未滤波的 `iq_raw/id_raw` 和母线电压，不是电压指令，也不是控制器使用的滤波值。
 
-`safety_div` 为 0 或 1 时全部每周期执行。
+`check_div` 为 0 或 1 时全部每周期执行。
 
 ### 5.3 热积累 I2t
 
@@ -468,11 +468,11 @@ qfoc_vloop_update(&foc);
 有效窗口长度：
 
 $$
-N = \left\lceil \frac{i2t\_window}{safety\_div} \right\rceil \times safety\_div,
+N = \left\lceil \frac{i2t\_window}{check\_div} \right\rceil \times check\_div,
 \qquad t_{window} = N \cdot T_s
 $$
 
-`safety_div` 为 0 或 1 时就是 `i2t_window`。例如 20 kHz、窗口 40000、div 10，对应 2 s。窗口太短容易误触发，太长响应慢，按电机热时间常数选；建议把 `i2t_window` 取成 `safety_div` 的整数倍。
+`check_div` 为 0 或 1 时就是 `i2t_window`。例如 20 kHz、窗口 40000、div 10，对应 2 s。窗口太短容易误触发，太长响应慢，按电机热时间常数选；建议把 `i2t_window` 取成 `check_div` 的整数倍。
 
 平均值判断避免单次采样误触发。改 `i2t_window` 或 `i2t_max` 时要手动清零 `foc.i2t_acc`、`foc.i2t_cnt`，否则旧窗口的数据会拿去和新阈值比较。
 
@@ -496,11 +496,11 @@ static int owner_safety(void *ctx, const QFocBaseStates *s)
 
     if(a->foc.limits.iph_max > 0.0f &&
        iph2 > a->foc.limits.iph_max * a->foc.limits.iph_max) {
-        a->foc.states.error = QFOC_ERROR_OVER_IPH;
+        a->foc.states.error = QFOC_ERROR_IPH_OCP;
         return -1;
     }
     if(s->vdc < 12.0f) {
-        a->foc.states.error = QFOC_ERROR_VDC_LOW;
+        a->foc.states.error = QFOC_ERROR_VDC_UVP;
         return -1;
     }
     return 0;
@@ -558,7 +558,7 @@ foc.limits.iph_max = 15.0f;
 注意事项：
 
 - 改 `i2t_window` 或 `i2t_max` 时，手动把 `foc.i2t_acc`、`foc.i2t_cnt` 清零。
-- 改 `safety_div` 不需要清计数器，计数到新值后自然生效。
+- 改 `check_div` 不需要清计数器，计数到新值后自然生效。
 - 改限值不会自动清 `error`。先放宽限值，再 `qfoc_error_clear()`。
 - 写入不是原子的。电流环中断正在读 `limits` 时改字段，可能读到半新半旧的值。从任务里改要关中断或用临界区。
 - `ops` 也是拷贝。运行中换回调要重新 `qfoc_init()`，这会清零状态和给定。
@@ -568,15 +568,15 @@ foc.limits.iph_max = 15.0f;
 | 枚举 | 值 | 来源 |
 |---|---|---|
 | `QFOC_ERROR_NONE` | 0 | 正常 |
-| `QFOC_ERROR_OVER_IPH` | -1 | 内置保护，过流 |
-| `QFOC_ERROR_OVER_VDC` | -2 | 内置保护，过压 |
+| `QFOC_ERROR_IPH_OCP` | -1 | 内置保护，过流 |
+| `QFOC_ERROR_VDC_OVP` | -2 | 内置保护，过压 |
 | `QFOC_ERROR_OVER_THERM` | -3 | 内置保护，I²t |
 | `QFOC_ERROR_OVER_VEL` | -4 | 内置保护，超速 |
 | `QFOC_ERROR_OVER_POS` | -5 | 内置保护，超程 |
 | `QFOC_ERROR_PHASE` | -6 | 预留给用户 `safety` |
 | `QFOC_ERROR_PARAM` | -7 | 预留给参数或配置错误 |
 | `QFOC_ERROR_SAFETY` | -8 | 用户 `safety` 返回非 0 但没写码 |
-| `QFOC_ERROR_VDC_LOW` | -9 | 内置保护，欠压 |
+| `QFOC_ERROR_VDC_UVP` | -9 | 内置保护，欠压 |
 
 框架函数本身只返回 0 或 -1，具体故障看 `foc->states.error`。`QFOC_ERROR_PARAM` 目前框架不会主动写入，参数错误时函数直接返回 -1。
 
@@ -879,8 +879,8 @@ SVM 限幅需要矢量模长，用快速平方根倒数：魔数 `0x5f3504f3` �
 | `QFocBase` | `ops`、`core`、`states`、`ctx` | 电流环实例 |
 | `QFocBaseStates` | `vdc`、`ia/ib/ic`、`iq/id`、`iq_raw/id_raw`、`idc`、`iq_set/id_set` | 电流环只读状态 |
 | `QFocOps` | `pwm_set`、`cur_ctrl`、`lpf_iqd`、`vel_ctrl`、`pos_ctrl`、`safety` | `qfoc` 的回调表 |
-| `QFocStates` | `pos`、`vel`、`pos_set`、`vel_set`、`cur_states`、`error` | 外环状态与锁存错误 |
-| `QFocLimits` | `iph_max`、`vdc_max`、`vdc_low`、`vel_max`、`pos_min/pos_max`、`i2t_window`、`i2t_max`、`safety_div` | 限值表，见 [5.1](#51-限值-qfoclimits) |
+| `QFocStates` | `pos`、`vel`、`pos_set`、`vel_set`、`elec`、`error` | 外环状态与锁存错误 |
+| `QFocLimits` | `iph_max`、`vdc_max`、`vdc_low`、`vel_max`、`pos_min/pos_max`、`i2t_window`、`i2t_max`、`check_div` | 限值表，见 [5.1](#51-限值-qfoclimits) |
 | `QFoc` | `cur_loop`、`states`、`limits`、`ops`、`ctx`、`i2t_acc`、`i2t_cnt`、`safety_cnt`、`output_off` | 完整控制器 |
 | `QFocMotor` | `PP`、`GR`、`Jm`、`Kt`、`Ke`、`Ls`、`Rs`、`psi` | 给回调用的参数表，库不存储 |
 
@@ -898,7 +898,7 @@ SVM 限幅需要矢量模长，用快速平方根倒数：魔数 `0x5f3504f3` �
 
 - 无动态分配。实例、PID、采样缓冲区都由调用者分配。
 - `qfoc_init()` 拷贝 `ops` 和 `limits`，但不拷贝 `ctx` 指向的内容；`ctx` 必须活得比实例久。
-- 不要按值拷贝 `QFoc`。`QFocStates::cur_states` 指向实例内部的 `cur_loop.states`，拷贝后指针仍指向原对象。
+- 不要按值拷贝 `QFoc`。`QFocStates::elec` 指向实例内部的 `cur_loop.states`，拷贝后指针仍指向原对象。
 - 不要缓存回调里的 `states` 指针，只在本次调用内使用。
 - 重新 `qfoc_init()` 会清零状态、给定、I²t 和错误。
 
@@ -958,12 +958,3 @@ SVM 限幅需要矢量模长，用快速平方根倒数：魔数 `0x5f3504f3` �
 
 ---
 
-## 文件结构
-
-```text
-App/qfoc/
-├── QFOC.md          本文
-├── qfoc_core.h/c    第一层：数学原语、内联变换、SVM 与 core 驱动
-├── qfoc_base.h/c    第二层：最小电流环
-└── qfoc.h/c         第三层：完整控制器
-```

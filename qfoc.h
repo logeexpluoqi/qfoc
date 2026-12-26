@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-11 00:34:40
- * Last Modified: 2026-12-26 20:39:24
+ * Last Modified: 2026-12-26 23:47:42
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -38,16 +38,16 @@ extern "C" {
  */
 typedef struct {
     /* --- mechanical parameters --- */
-    uint8_t PP; ///< Number of pole pairs. (required)
-    fp_t GR;    ///< Gear ratio between motor and output shaft. (required, 1.0f if none)
-    fp_t Jm;    ///< Motor inertia, unit: kg·m². (optional)
+    uint8_t PP; // Number of pole pairs. (required)
+    fp_t GR;    // Gear ratio between motor and output shaft. (required, 1.0f if none)
+    fp_t Jm;    // Motor inertia, unit: kg·m². (optional)
 
     /* --- electrical parameters --- */
-    fp_t Kt;  ///< Torque constant, unit: Nm/A. (required)
-    fp_t Ke;  ///< Back-EMF constant, unit: V·s/rad. (required)
-    fp_t Ls;  ///< Stator phase inductance, unit: H. (optional)
-    fp_t Rs;  ///< Stator phase resistance, unit: Ω. (optional)
-    fp_t psi; ///< Rotor flux linkage, unit: Wb. (optional)
+    fp_t Kt;  // Torque constant, unit: Nm/A. (required)
+    fp_t Ke;  // Back-EMF constant, unit: V·s/rad. (required)
+    fp_t Ls;  // Stator phase inductance, unit: H. (optional)
+    fp_t Rs;  // Stator phase resistance, unit: Ω. (optional)
+    fp_t psi; // Rotor flux linkage, unit: Wb. (optional)
 } QFocMotor;
 
 /**
@@ -57,53 +57,53 @@ typedef struct {
  * range. Used by the built-in interlock when QFocOps::safety is NULL.
  */
 typedef struct {
-    fp_t iph_max; ///< Maximum peak phase current, unit: A, <= 0 means no limit.
-    fp_t vdc_max; ///< Maximum DC bus voltage, unit: V, <= 0 means no limit.
-    fp_t vdc_low; ///< Minimum DC bus voltage, unit: V, <= 0 means no limit.
-    fp_t vel_max; ///< Maximum velocity, <= 0 means no limit.
-    fp_t pos_min; ///< Lower position bound; the range is disabled when pos_min >= pos_max.
-    fp_t pos_max; ///< Upper position bound.
+    fp_t iph_max; // Maximum peak phase current, unit: A, <= 0 means no limit.
+    fp_t vdc_max; // Maximum DC bus voltage, unit: V, <= 0 means no limit.
+    fp_t vdc_low; // Minimum DC bus voltage, unit: V, <= 0 means no limit.
+    fp_t vel_max; // Maximum velocity, <= 0 means no limit.
+    fp_t pos_min; // Lower position bound; the range is disabled when pos_min >= pos_max.
+    fp_t pos_max; // Upper position bound.
 
-    size_t i2t_window; ///< Thermal accumulation window, unit: control periods.
-    fp_t i2t_max;      ///< Maximum average I², unit: A², <= 0 means no limit.
+    size_t i2t_window; // Thermal accumulation window, unit: control periods.
+    fp_t i2t_max;      // Maximum average I², unit: A², <= 0 means no limit.
 
-    uint16_t safety_div; ///< Slow-check divider: vdc/iph run every cycle,
-                         ///< vel/pos and the I²t evaluation every N. 0 or 1
-                         ///< means every cycle. Larger values lower ISR load
-                         ///< but delay mechanical/thermal protection.
+    uint16_t check_div; // Slow-check divider: vdc/iph run every cycle,
+                        // vel/pos and the I²t evaluation every N. 0 or 1
+                        // means every cycle. Larger values lower ISR load
+                        // but delay mechanical/thermal protection.
 } QFocLimits;
 
 /**
  * @brief Framework error codes, stored in QFocStates::error.
  */
 typedef enum {
-    QFOC_ERROR_NONE = 0,        ///< No error.
-    QFOC_ERROR_OVER_IPH = -1,   ///< Peak phase current exceeded.
-    QFOC_ERROR_OVER_VDC = -2,   ///< Over voltage (DC bus).
-    QFOC_ERROR_OVER_THERM = -3, ///< Over thermal I²t.
-    QFOC_ERROR_OVER_VEL = -4,   ///< Velocity limit exceeded.
-    QFOC_ERROR_OVER_POS = -5,   ///< Position limit exceeded.
-    QFOC_ERROR_PHASE = -6,      ///< Phase / commutation fault.
-    QFOC_ERROR_PARAM = -7,      ///< Invalid parameter or NULL configuration.
-    QFOC_ERROR_SAFETY = -8,     ///< User safety callback reported a fault.
-    QFOC_ERROR_VDC_LOW = -9,    ///< Under voltage (DC bus).
+    QFOC_ERROR_NONE = 0,        // No error.
+    QFOC_ERROR_IPH_OCP = -1,    // Peak phase current exceeded.
+    QFOC_ERROR_VDC_OVP = -2,    // Over voltage (DC bus).
+    QFOC_ERROR_OVER_THERM = -3, // Over thermal I²t.
+    QFOC_ERROR_OVER_VEL = -4,   // Velocity limit exceeded.
+    QFOC_ERROR_OVER_POS = -5,   // Position limit exceeded.
+    QFOC_ERROR_PHASE = -6,      // Phase / commutation fault.
+    QFOC_ERROR_PARAM = -7,      // Invalid parameter or NULL configuration.
+    QFOC_ERROR_SAFETY = -8,     // User safety callback reported a fault.
+    QFOC_ERROR_VDC_UVP = -9,    // Under voltage (DC bus).
 } QFocError;
 
 /**
  * @brief Outer-loop state: feedback, references and the latched error.
  *
  * Passed read-only to the velocity and position callbacks; current-loop signals
- * are available through @ref cur_states.
+ * are available through @ref elec.
  */
 typedef struct {
-    fp_t pos; ///< Measured position (see @ref QFocMotor::GR for the reference frame).
-    fp_t vel; ///< Measured velocity.
+    fp_t pos; // Measured position (see @ref QFocMotor::GR for the reference frame).
+    fp_t vel; // Measured velocity.
 
-    fp_t pos_set; ///< Position reference, set by qfoc_pos_set().
-    fp_t vel_set; ///< Velocity reference, set by qfoc_vel_set() or the position loop.
+    fp_t pos_set; // Position reference, set by qfoc_pos_set().
+    fp_t vel_set; // Velocity reference, set by qfoc_vel_set() or the position loop.
 
-    const QFocBaseStates *cur_states; ///< Read-only current-loop state from qfoc_base_update().
-    QFocError error;                  ///< Latched error, QFOC_ERROR_NONE when healthy.
+    const QFocBaseStates *elec; // Read-only electrical state from qfoc_base_update().
+    QFocError error;            // Latched error, QFOC_ERROR_NONE when healthy.
 } QFocStates;
 
 /**
@@ -133,31 +133,31 @@ typedef int (*QFocPositionCtrlFn)(void *ctx, const QFocStates *states, fp_t *vel
  * the output gating and error latching rules.
  */
 typedef struct {
-    QFocPwmSetFn pwm_set;        ///< Writes the normalized duty cycles. Required.
-    QFocCurrentCtrlFn cur_ctrl;  ///< Current (torque) loop. Required for qfoc_iloop_update().
-    QFocLpfIqdFn lpf_iqd;        ///< Optional iq/id low-pass filter, may be NULL.
-    QFocVelocityCtrlFn vel_ctrl; ///< Velocity loop. Required for qfoc_vloop_update().
-    QFocPositionCtrlFn pos_ctrl; ///< Position loop. Required for qfoc_ploop_update().
-    QFocSafetyFn safety;         ///< Current-loop interlock. Optional, may be NULL.
+    QFocPwmSetFn pwm_set;        // Writes the normalized duty cycles. Required.
+    QFocCurrentCtrlFn cur_ctrl;  // Current (torque) loop. Required for qfoc_iloop_update().
+    QFocLpfIqdFn lpf_iqd;        // Optional iq/id low-pass filter, may be NULL.
+    QFocVelocityCtrlFn vel_ctrl; // Velocity loop. Required for qfoc_vloop_update().
+    QFocPositionCtrlFn pos_ctrl; // Position loop. Required for qfoc_ploop_update().
+    QFocSafetyFn safety;         // Current-loop interlock. Optional, may be NULL.
 } QFocOps;
 
 /**
  * @brief Top-level FOC controller.
  *
  * Self-contained: qfoc_init() copies the callbacks and limits. Do not copy a
- * QFoc by value, since QFocStates::cur_states points into the instance.
+ * QFoc by value, since QFocStates::elec points into the instance.
  */
 typedef struct {
-    QFocBase cur_loop; ///< Embedded current-loop machinery (qfoc_base).
-    QFocStates states; ///< Outer-loop state, references and latched error.
-    QFocLimits limits; ///< Safety limits (copied by qfoc_init()).
-    QFocOps ops;       ///< User callbacks (copied by qfoc_init()).
-    void *ctx;         ///< User context passed to qfoc_init(), forwarded to callbacks.
+    QFocBase cur_loop; // Embedded current-loop machinery (qfoc_base).
+    QFocStates states; // Outer-loop state, references and latched error.
+    QFocLimits limits; // Safety limits (copied by qfoc_init()).
+    QFocOps ops;       // User callbacks (copied by qfoc_init()).
+    void *ctx;         // User context passed to qfoc_init(), forwarded to callbacks.
 
-    fp_t i2t_acc;        ///< Thermal accumulator: sum of I² over the current window.
-    size_t i2t_cnt;      ///< Thermal accumulator: samples in the current window.
-    uint16_t safety_cnt; ///< Divider counter for the built-in slow checks.
-    uint8_t output_off;  ///< Non-zero after the zero vector was written on a latched error.
+    fp_t i2t_acc;        // Thermal accumulator: sum of I² over the current window.
+    size_t i2t_cnt;      // Thermal accumulator: samples in the current window.
+    uint16_t safety_cnt; // Divider counter for the built-in slow checks.
+    uint8_t output_off;  // Non-zero after the zero vector was written on a latched error.
 } QFoc;
 
 /**

@@ -1,7 +1,7 @@
 /**
  * Author: luoqi
  * Created Date: 2026-09-06 00:08:49
- * Last Modified: 2026-12-26 20:39:0
+ * Last Modified: 2026-12-26 23:47:4
  * Modified By: luoqi at <**@****>
  * Copyright (c) 2026 <*****>
  * Description:
@@ -11,8 +11,7 @@
 
 #include "qfoc_core.h"
 
-_Static_assert(sizeof(fp_t) == 4 && sizeof(int32_t) == 4,
-               "qfoc_core requires 32-bit float and 32-bit int");
+_Static_assert(sizeof(fp_t) == 4 && sizeof(int32_t) == 4, "qfoc_core requires 32-bit float and 32-bit int");
 
 /**
  * @brief Fast fmod (remainder of x / y) without pulling in libm.
